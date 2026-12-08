@@ -70,6 +70,12 @@ async def get_available_transitions(db: AsyncSession, issue: Issue) -> list[Work
       **or** ``from_status_id IS NULL`` (global transition).
     """
 
+    from jira_emulator.services import permission_service as perms
+
+    # Jira lists only the transitions the user may perform.
+    if not await perms.can(db, issue.project_id, perms.TRANSITION_ISSUES):
+        return []
+
     workflow = await get_workflow_for_issue(db, issue)
     if workflow is None:
         return []
@@ -119,6 +125,11 @@ async def execute_transition(
       - ``resolution_id`` and ``resolved_at`` are cleared.
     * ``updated_at`` is refreshed.
     """
+    from jira_emulator.services import permission_service as perms
+
+    await perms.require(db, issue.project_id, perms.TRANSITION_ISSUES)
+    if fields and "assignee" in fields:
+        await perms.require(db, issue.project_id, perms.ASSIGN_ISSUES)
 
     from jira_emulator.services import history_service
 

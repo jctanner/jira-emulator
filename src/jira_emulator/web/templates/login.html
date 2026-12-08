@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% set hide_nav = true %}
+
+{% block title %}Log in - Jira Emulator{% endblock %}
+
+{% block content %}
+<div class="card" style="max-width: 400px; margin: 48px auto;">
+    <h1 style="margin-top: 0;">Log in</h1>
+    <p>This emulator requires a username and password. API tokens cannot be used to sign in here.</p>
+    {% if error %}
+    <div class="result-banner result-banner-error" role="alert">{{ error }}</div>
+    {% endif %}
+    <form method="post" action="/login">
+        <input type="hidden" name="next" value="{{ next }}">
+        <div class="form-field">
+            <label for="login-username">Username or email</label>
+            <input id="login-username" type="text" name="username" value="{{ username }}" autocomplete="username" required autofocus style="width: 100%;">
+        </div>
+        <div class="form-field">
+            <label for="login-password">Password</label>
+            <input id="login-password" type="password" name="password" autocomplete="current-password" required style="width: 100%;">
+        </div>
+        <button type="submit" class="btn btn-primary">Log in</button>
+    </form>
+</div>
+{% endblock %}

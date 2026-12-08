@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from jira_emulator.auth.middleware import get_current_user
+from jira_emulator.auth.middleware import get_current_user, get_optional_user
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
 from jira_emulator.models.issue_type import IssueType
@@ -34,7 +34,7 @@ def _status_category_for(category: str) -> dict:
 @router.get("/serverInfo")
 async def get_server_info(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User | None = Depends(get_optional_user),
 ):
     """Return Jira-compatible server information for connectivity/capability checks."""
     return {

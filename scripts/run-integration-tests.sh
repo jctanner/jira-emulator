@@ -62,7 +62,8 @@ cleanup() {
 trap cleanup EXIT
 
 export DATABASE_URL="sqlite+aiosqlite:///${TMPDIR}/jira.db"
-export AUTH_MODE="permissive"
+# The default is strict; INTEGRATION_AUTH_MODE=permissive runs the legacy mode.
+export AUTH_MODE="${INTEGRATION_AUTH_MODE:-strict}"
 export SEED_DATA="true"
 export ATTACHMENT_DIR="${TMPDIR}/attachments"
 export BASE_URL="http://localhost:${INTEGRATION_API_PORT}"

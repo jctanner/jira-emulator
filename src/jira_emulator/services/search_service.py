@@ -95,7 +95,11 @@ async def search_issues(
     # ---- Parse & Transform ----
     tree = parse_jql(jql)
     transformer = JQLTransformer()
-    where_clauses, order_by_clauses = transformer.transform(tree, current_username)
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    visible = await visible_project_ids(db)
+    where_clauses, order_by_clauses = transformer.transform(tree, current_username, visible)
+    where_clauses = [*where_clauses, *await _visibility(db)]
 
     # ---- Count total matching issues ----
     count_stmt = select(sa_func.count()).select_from(Issue)
@@ -170,12 +174,26 @@ _ID_ONLY_PAGE_CAP = 5000
 _PAGE_CAP = 1000
 
 
-def _bounded_where(jql: str, current_username: str | None) -> tuple[list, list]:
+async def _visibility(db: AsyncSession) -> list:
+    """Browse Projects as part of the SQL, so totals, counts and pages agree.
+
+    Never fetch an unrestricted page and filter it afterwards: that would
+    leak counts and break pagination.
+    """
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    visible = await visible_project_ids(db)
+    if visible is None:
+        return []
+    return [Issue.project_id.in_(sorted(visible))]
+
+
+def _bounded_where(jql: str, current_username: str | None, visible=None) -> tuple[list, list]:
     """Parse *jql*, rejecting empty or ORDER BY-only (unbounded) queries."""
     if not jql or not jql.strip():
         raise ValueError(UNBOUNDED_JQL_MESSAGE)
     tree = parse_jql(jql)
-    where_clauses, order_by_clauses = JQLTransformer().transform(tree, current_username)
+    where_clauses, order_by_clauses = JQLTransformer().transform(tree, current_username, visible)
     if not where_clauses:
         raise ValueError(UNBOUNDED_JQL_MESSAGE)
     return where_clauses, order_by_clauses
@@ -206,7 +224,10 @@ async def search_issues_jql(
     start_at = decode_page_token(next_page_token) if next_page_token else 0
 
     current_username = current_user.username if current_user else None
-    where_clauses, order_by_clauses = _bounded_where(jql, current_username)
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    where_clauses, order_by_clauses = _bounded_where(jql, current_username, await visible_project_ids(db))
+    where_clauses = [*where_clauses, *await _visibility(db)]
 
     stmt = select(Issue).options(*issue_service._issue_load_options()).where(*where_clauses)
     if order_by_clauses:
@@ -245,6 +266,9 @@ async def search_issues_jql(
 async def approximate_count(db: AsyncSession, jql: str, current_user: User | None = None) -> dict:
     """``POST /search/approximate-count``: ``{"count": n}`` for bounded JQL."""
     current_username = current_user.username if current_user else None
-    where_clauses, _ = _bounded_where(jql, current_username)
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    where_clauses, _ = _bounded_where(jql, current_username, await visible_project_ids(db))
+    where_clauses = [*where_clauses, *await _visibility(db)]
     count = (await db.execute(select(sa_func.count()).select_from(Issue).where(*where_clauses))).scalar_one()
     return {"count": count}

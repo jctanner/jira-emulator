@@ -9,11 +9,13 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from jira_emulator.auth.middleware import _permissive_auth, _strict_auth, get_current_user
+from jira_emulator.auth.middleware import _permissive_auth, _strict_auth, require_admin
 from jira_emulator.config import get_settings
 from jira_emulator.database import Base, get_db, get_engine, get_session_factory
 from jira_emulator.models.user import User
 from jira_emulator.schemas.admin import ImportRequest, ImportResponse
+from jira_emulator.services import auth_service
+from jira_emulator.services.bootstrap_service import reinitialize_identity
 from jira_emulator.services.config_import_service import import_project_config
 from jira_emulator.services.import_service import import_archive, import_issues
 from jira_emulator.services.project_admin_service import create_project, delete_project
@@ -43,6 +45,14 @@ async def _authenticate_reset_request(request: Request) -> User:
             request.state.user = user
         elif settings.AUTH_MODE == "strict":
             user = await _strict_auth(request, db, request.headers.get("Authorization", ""), settings)
+            if not await auth_service.is_admin(db, user):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "errorMessages": ["You must be a Jira administrator to perform this operation."],
+                        "errors": {},
+                    },
+                )
         else:
             user = await _permissive_auth(request, db, request.headers.get("Authorization", ""), settings)
         await db.commit()
@@ -71,7 +81,7 @@ def _project_response(project) -> dict:
 @router.post("/import", response_model=ImportResponse)
 async def import_data(
     body: ImportRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Import issues into the Jira emulator."""
@@ -88,7 +98,7 @@ async def import_data(
 @router.post("/import/file", response_model=ImportResponse)
 async def import_file_upload(
     file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Import issues from a JSON or archive file upload (.json, .zip, .tar.gz, .tgz, .tar)."""
@@ -152,7 +162,7 @@ async def import_file_upload(
 @router.post("/import/project-config")
 async def import_project_config_upload(
     file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Import a v1.0 project configuration JSON file."""
@@ -190,7 +200,7 @@ async def import_project_config_upload(
 @router.post("/projects", status_code=201)
 async def create_admin_project(
     body: AdminProjectCreateBody,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Create a project from the admin API."""
@@ -211,7 +221,7 @@ async def create_admin_project(
 @router.delete("/projects/{project_key}", status_code=204)
 async def delete_admin_project(
     project_key: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Delete a project and its issues from the admin API."""
@@ -236,6 +246,7 @@ async def reset_database(
         factory = get_session_factory()
         async with factory() as session:
             await load_seed_data(session)
+        await reinitialize_identity(get_settings())
 
     return {"message": "Database reset successfully"}
 
@@ -248,7 +259,7 @@ async def get_requests(
     request: Request,
     since: int = 0,
     limit: int | None = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     """List recorded write requests with seq greater than ``since``, oldest first."""
     audit = request.app.state.request_audit
@@ -262,7 +273,7 @@ async def get_requests(
 
 
 @router.delete("/requests", status_code=204)
-async def clear_requests(request: Request, current_user: User = Depends(get_current_user)):
+async def clear_requests(request: Request, current_user: User = Depends(require_admin)):
     """Empty the request audit; sequence numbers keep increasing."""
     request.app.state.request_audit.clear()
     return Response(status_code=204)
@@ -284,7 +295,7 @@ def _check_snapshots_enabled():
 
 
 @router.get("/snapshots")
-async def get_snapshots(current_user: User = Depends(get_current_user)):
+async def get_snapshots(current_user: User = Depends(require_admin)):
     """List available snapshots."""
     _check_snapshots_enabled()
     return {"enabled": True, "snapshots": list_snapshots()}
@@ -293,7 +304,7 @@ async def get_snapshots(current_user: User = Depends(get_current_user)):
 @router.post("/snapshots", status_code=201)
 async def post_snapshot(
     body: SnapshotCreateBody | None = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     """Create a new database snapshot."""
     _check_snapshots_enabled()
@@ -303,7 +314,7 @@ async def post_snapshot(
 
 
 @router.post("/snapshots/{name}/restore")
-async def post_restore(name: str, current_user: User = Depends(get_current_user)):
+async def post_restore(name: str, current_user: User = Depends(require_admin)):
     """Restore a snapshot in place; the restored data is live when this returns."""
     _check_snapshots_enabled()
     try:
@@ -313,11 +324,13 @@ async def post_restore(name: str, current_user: User = Depends(get_current_user)
     # Drop pooled connections so later requests open fresh ones on the
     # restored file.
     await get_engine().dispose()
+    # Older snapshots predate the role tables or have no administrator.
+    await reinitialize_identity(get_settings())
     return {"message": "Snapshot restored.", **info}
 
 
 @router.delete("/snapshots/{name}", status_code=204)
-async def delete_snap(name: str, current_user: User = Depends(get_current_user)):
+async def delete_snap(name: str, current_user: User = Depends(require_admin)):
     """Delete a snapshot."""
     _check_snapshots_enabled()
     try:

@@ -1282,7 +1282,10 @@ When determining which workflow to use for an issue:
 
 ## 8. Authentication
 
-### 8.1 Default Mode (Permissive)
+See `docs/authentication.md` for the maintained description. Strict mode is
+the default; permissive and none are explicit legacy opt-outs.
+
+### 8.1 Permissive Mode (legacy opt-out)
 
 - Accept any `Authorization` header (Basic or Bearer)
 - Extract username from Basic auth email or create a default user
@@ -1290,12 +1293,13 @@ When determining which workflow to use for an issue:
 - All API calls succeed regardless of token validity
 - The `/rest/api/2/myself` endpoint returns the extracted user
 
-### 8.2 Strict Mode (Optional)
+### 8.2 Strict Mode (default)
 
-When `AUTH_MODE=strict` is set:
-- Validate Basic auth credentials against `users` table
-- Validate Bearer tokens against a `tokens` table
-- Return 401 for invalid credentials
+- Validate Basic `user:password`, or Basic `user|email:api_token` for a token owned by that user
+- Validate Bearer tokens against the `api_tokens` table
+- Accept a `JSESSIONID` session when no `Authorization` header is sent
+- Return 401 for missing or invalid credentials; `serverInfo` is anonymous
+- Require the global admin role for administration (403 otherwise)
 
 ### 8.3 No-Auth Mode
 
@@ -1509,7 +1513,7 @@ EXPOSE 8080
 ENV DATABASE_URL=sqlite:///data/jira.db
 ENV HOST=0.0.0.0
 ENV PORT=8080
-ENV AUTH_MODE=permissive
+ENV AUTH_MODE=strict
 ENV IMPORT_ON_STARTUP=false
 ENV IMPORT_DIR=/data/import
 
@@ -1531,7 +1535,7 @@ CMD ["python", "-m", "jira_emulator", "serve"]
 | `DATABASE_URL` | `sqlite:///data/jira.db` | SQLite database path |
 | `HOST` | `0.0.0.0` | Listen address |
 | `PORT` | `8080` | Listen port |
-| `AUTH_MODE` | `permissive` | Auth mode: `permissive`, `strict`, `none` |
+| `AUTH_MODE` | `strict` | Auth mode: `strict`, or the legacy `permissive` / `none` |
 | `IMPORT_ON_STARTUP` | `false` | Auto-import from `/data/import` on startup |
 | `IMPORT_DIR` | `/data/import` | Directory to scan for import files |
 | `BASE_URL` | `http://localhost:8080` | Base URL for `self` links in responses |

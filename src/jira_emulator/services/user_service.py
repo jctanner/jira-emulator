@@ -56,6 +56,24 @@ async def get_or_create_user(
     return user
 
 
+async def resolve_user_reference(db: AsyncSession, display_name: str, username: str) -> User:
+    """A user named in issue data (assignee, reporter, watcher).
+
+    The emulator normally creates unknown users on the fly. While project
+    permissions are enforced, only administrators may do that implicitly;
+    anyone else must name an existing user (user management is admin-only).
+    """
+    from jira_emulator.services.permission_service import current_context
+
+    ctx = current_context()
+    if ctx is not None and not ctx.unrestricted:
+        user = await get_user_by_username(db, username)
+        if user is None:
+            raise ValueError(f"User '{username}' does not exist.")
+        return user
+    return await get_or_create_user(db, display_name=display_name, username=username)
+
+
 async def create_user(
     db: AsyncSession,
     username: str,

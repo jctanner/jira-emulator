@@ -42,13 +42,14 @@ async def create_api_token(
     user: User,
     name: str,
     expiration_days: int | None = None,
+    raw_token: str | None = None,
 ) -> tuple[ApiToken, str]:
     """Create a new API token for a user.
 
     Returns (ApiToken model, raw_token_string). The raw token is only
     available at creation time.
     """
-    raw_token = generate_token()
+    raw_token = raw_token or generate_token()
 
     expires_at = None
     if expiration_days is not None:
@@ -66,15 +67,21 @@ async def create_api_token(
     return token, raw_token
 
 
-async def validate_api_token(db: AsyncSession, raw_token: str) -> User | None:
-    """Validate a Bearer token and return its owning User, or None."""
-    now = datetime.utcnow()
-    result = await db.execute(
-        select(ApiToken).options(selectinload(ApiToken.user)).where(ApiToken.active == True)  # noqa: E712
+def _token_candidates(raw_token: str):
+    """Active tokens whose stored non-secret prefix matches (or is unknown)."""
+    return (
+        select(ApiToken)
+        .options(selectinload(ApiToken.user))
+        .where(
+            ApiToken.active == True,  # noqa: E712
+            (ApiToken.token_prefix == raw_token[:8]) | (ApiToken.token_prefix.is_(None)),
+        )
     )
-    tokens = result.scalars().all()
 
-    for token in tokens:
+
+async def _match_token(db: AsyncSession, raw_token: str, stmt) -> User | None:
+    now = datetime.utcnow()
+    for token in (await db.execute(stmt)).scalars().all():
         if token.expires_at and token.expires_at < now:
             continue
         if not token.user.active:
@@ -83,28 +90,68 @@ async def validate_api_token(db: AsyncSession, raw_token: str) -> User | None:
             token.last_used_at = now
             await db.flush()
             return token.user
-
     return None
 
 
-async def authenticate_basic(db: AsyncSession, username_or_email: str, password: str) -> User | None:
-    """Authenticate via username/email + password. Returns User or None."""
-    # Try username first, then email
+async def validate_api_token(db: AsyncSession, raw_token: str) -> User | None:
+    """Validate a Bearer token and return its owning active User, or None."""
+    if not raw_token:
+        return None
+    return await _match_token(db, raw_token, _token_candidates(raw_token))
+
+
+async def _find_login_user(db: AsyncSession, username_or_email: str) -> User | None:
     result = await db.execute(
         select(User).where((User.username == username_or_email) | (User.email == username_or_email))
     )
-    user = result.scalar_one_or_none()
+    user = result.scalars().first()
+    if user is None or not user.active:
+        return None
+    return user
 
-    if user is None:
-        return None
-    if not user.active:
-        return None
-    if user.password_hash is None:
+
+async def authenticate_password(db: AsyncSession, username_or_email: str, password: str) -> User | None:
+    """Username/email + password only (browser and session login)."""
+    user = await _find_login_user(db, username_or_email)
+    if user is None or user.password_hash is None or not password:
         return None
     if not verify_password(password, user.password_hash):
         return None
-
     return user
+
+
+async def authenticate_basic(db: AsyncSession, username_or_email: str, secret: str) -> User | None:
+    """Basic auth: the secret is the user's password or one of *their* API tokens.
+
+    Jira Cloud's Basic form is ``email:api_token``; Jira Data Center also
+    accepts ``username:password``. A token only authenticates the user it
+    belongs to, so a valid token cannot be paired with another username.
+    """
+    user = await authenticate_password(db, username_or_email, secret)
+    if user is not None:
+        return user
+    owner = await _find_login_user(db, username_or_email)
+    if owner is None or not secret:
+        return None
+    return await _match_token(db, secret, _token_candidates(secret).where(ApiToken.user_id == owner.id))
+
+
+async def user_has_role(db: AsyncSession, user: User, role_name: str) -> bool:
+    from jira_emulator.models.role import Role, UserRole
+
+    result = await db.execute(
+        select(UserRole.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(UserRole.user_id == user.id, Role.name == role_name)
+        .limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+async def is_admin(db: AsyncSession, user: User) -> bool:
+    from jira_emulator.models.role import ADMIN_ROLE
+
+    return await user_has_role(db, user, ADMIN_ROLE)
 
 
 async def change_password(

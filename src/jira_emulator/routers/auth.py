@@ -1,12 +1,12 @@
 """Authentication endpoints: /rest/api/2/myself and /rest/auth/1/session."""
 
-import uuid
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jira_emulator.auth.middleware import get_current_user
+from jira_emulator.auth.sessions import SESSION_COOKIE, create_session, delete_session, session_user_id
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
 from jira_emulator.models.user import User
@@ -21,9 +21,6 @@ from jira_emulator.services import auth_service
 from jira_emulator.services.user_service import get_user_by_username
 
 router = APIRouter()
-
-# In-memory session store: session_id -> user_id
-_sessions: dict[str, int] = {}
 
 
 def _format_datetime(dt: datetime | None) -> str | None:
@@ -62,7 +59,16 @@ async def change_own_password(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    """Change the current user's own password."""
+    """Change the current user's own password.
+
+    In strict mode the current password is required, so a borrowed session
+    or token cannot take over the account; every session is signed out.
+    """
+    if get_settings().AUTH_MODE == "strict" and not body.currentPassword:
+        raise HTTPException(
+            status_code=403,
+            detail={"errorMessages": ["Current password is incorrect"], "errors": {}},
+        )
     success = await auth_service.change_password(
         db,
         current_user,
@@ -74,6 +80,9 @@ async def change_own_password(
             status_code=403,
             detail={"errorMessages": ["Current password is incorrect"], "errors": {}},
         )
+    from jira_emulator.auth.sessions import delete_user_sessions
+
+    delete_user_sessions(current_user.id)
     return Response(status_code=204)
 
 
@@ -101,8 +110,8 @@ async def session_login(
 
         user = await get_or_create_user(db, body.username, body.username)
     else:
-        # strict mode: validate credentials
-        user = await auth_service.authenticate_basic(db, body.username, body.password)
+        # strict mode: validate the password (API tokens are not login passwords)
+        user = await auth_service.authenticate_password(db, body.username, body.password)
         if user is None:
             raise HTTPException(
                 status_code=401,
@@ -112,8 +121,7 @@ async def session_login(
                 },
             )
 
-    session_id = str(uuid.uuid4())
-    _sessions[session_id] = user.id
+    session_id = create_session(user.id, settings.SESSION_MAX_AGE_SECONDS)
 
     response = SessionLoginResponse(
         session=SessionInfo(name="JSESSIONID", value=session_id),
@@ -137,14 +145,10 @@ async def get_session(
     base_url = settings.BASE_URL
 
     # Check for JSESSIONID cookie
-    session_id = request.cookies.get("JSESSIONID")
-    if session_id and session_id in _sessions:
-        user_id = _sessions[session_id]
-        from sqlalchemy import select
-
-        result = await db.execute(select(User).where(User.id == user_id))
-        user = result.scalar_one_or_none()
-        if user:
+    user_id = session_user_id(request.cookies.get(SESSION_COOKIE))
+    if user_id is not None:
+        user = await db.get(User, user_id)
+        if user and user.active:
             return {
                 "self": f"{base_url}/rest/api/2/user?username={user.username}",
                 "name": user.username,
@@ -186,7 +190,5 @@ async def get_session(
 @router.delete("/rest/auth/1/session")
 async def session_logout(request: Request):
     """Logout: remove the session."""
-    session_id = request.cookies.get("JSESSIONID")
-    if session_id and session_id in _sessions:
-        del _sessions[session_id]
+    delete_session(request.cookies.get(SESSION_COOKIE))
     return Response(status_code=204)

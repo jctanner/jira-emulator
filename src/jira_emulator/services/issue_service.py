@@ -181,20 +181,42 @@ def _issue_load_options():
 # ---------------------------------------------------------------------------
 
 
+async def _require_project_admin(db: AsyncSession, project_id: int) -> None:
+    """Creating a component or version from issue fields is project administration."""
+    from jira_emulator.services import permission_service as perms
+
+    await perms.require(
+        db,
+        project_id,
+        perms.ADMINISTER_PROJECTS,
+        "Only a project administrator can create components and versions; use existing ones.",
+    )
+
+
 async def get_issue(db: AsyncSession, issue_id_or_key: str) -> Issue | None:
-    """Retrieve a single issue by key (e.g. ``RHAIRFE-42``) or numeric id."""
+    """Retrieve a single issue by key (e.g. ``RHAIRFE-42``) or numeric id.
+
+    With project permissions enforced, an issue the current user cannot
+    browse is reported as missing, so every caller answers 404 the way Jira
+    Cloud does and never reveals that the key exists.
+    """
     stmt = select(Issue).options(*_issue_load_options())
 
     if "-" in str(issue_id_or_key):
-        result = await db.execute(stmt.where(Issue.key == issue_id_or_key))
-        return result.scalar_one_or_none()
+        issue = (await db.execute(stmt.where(Issue.key == issue_id_or_key))).scalar_one_or_none()
+    else:
+        try:
+            numeric_id = int(issue_id_or_key)
+        except ValueError:
+            return None
+        issue = (await db.execute(stmt.where(Issue.id == numeric_id))).scalar_one_or_none()
 
-    try:
-        numeric_id = int(issue_id_or_key)
-        result = await db.execute(stmt.where(Issue.id == numeric_id))
-        return result.scalar_one_or_none()
-    except ValueError:
-        return None
+    if issue is not None:
+        from jira_emulator.services.permission_service import can_browse
+
+        if not await can_browse(db, issue.project_id):
+            return None
+    return issue
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +246,19 @@ async def create_issue(
 
     result = await db.execute(select(Project).where(Project.key == project_key))
     project = result.scalar_one_or_none()
-    if project is None:
+    from jira_emulator.services import permission_service as perms
+
+    # Jira Cloud needs Browse projects and Create issues in the target
+    # project. An unbrowsable project is reported as missing.
+    if project is None or not await perms.can_browse(db, project.id):
         raise ValueError(f"Project '{project_key}' not found")
+    await perms.require(db, project.id, perms.CREATE_ISSUES)
+    if (fields.get("assignee") or {}).get("name"):
+        await perms.require(db, project.id, perms.ASSIGN_ISSUES)
+    if (fields.get("reporter") or {}).get("name") not in (None, "", current_user.username):
+        await perms.require(
+            db, project.id, "MODIFY_REPORTER", "You do not have permission to set the reporter of an issue."
+        )
 
     # -- issue type --
     issue_type_data = fields.get("issuetype", {})
@@ -277,7 +310,7 @@ async def create_issue(
     assignee: User | None = None
     assignee_data = fields.get("assignee")
     if assignee_data and assignee_data.get("name"):
-        assignee = await user_service.get_or_create_user(
+        assignee = await user_service.resolve_user_reference(
             db,
             display_name=assignee_data.get("displayName") or assignee_data["name"],
             username=assignee_data["name"],
@@ -287,7 +320,7 @@ async def create_issue(
     reporter: User = current_user
     reporter_data = fields.get("reporter")
     if reporter_data and reporter_data.get("name"):
-        reporter = await user_service.get_or_create_user(
+        reporter = await user_service.resolve_user_reference(
             db,
             display_name=reporter_data.get("displayName") or reporter_data["name"],
             username=reporter_data["name"],
@@ -385,6 +418,7 @@ async def create_issue(
         )
         component = result.scalar_one_or_none()
         if component is None:
+            await _require_project_admin(db, project.id)
             component = Component(project_id=project.id, name=comp_name)
             db.add(component)
             await db.flush()
@@ -403,6 +437,7 @@ async def create_issue(
         )
         version = result.scalar_one_or_none()
         if version is None:
+            await _require_project_admin(db, project.id)
             version = Version(project_id=project.id, name=fv_name)
             db.add(version)
             await db.flush()
@@ -421,6 +456,7 @@ async def create_issue(
         )
         version = result.scalar_one_or_none()
         if version is None:
+            await _require_project_admin(db, project.id)
             version = Version(project_id=project.id, name=av_name)
             db.add(version)
             await db.flush()
@@ -480,6 +516,27 @@ async def update_issue(
     issue = await get_issue(db, issue_id_or_key)
     if issue is None:
         raise ValueError(f"Issue '{issue_id_or_key}' not found")
+
+    from jira_emulator.services import permission_service as perms
+
+    await perms.require(db, issue.project_id, perms.EDIT_ISSUES)
+
+    def _changes(name: str, current: User | None) -> bool:
+        if update_ops and name in update_ops:
+            return True
+        if not fields or name not in fields:
+            return False
+        wanted = (fields[name] or {}).get("name") if isinstance(fields[name], dict) else fields[name]
+        return (wanted or None) != (current.username if current else None)
+
+    if update_ops and "comment" in update_ops:
+        await perms.require(db, issue.project_id, perms.ADD_COMMENTS)
+    if _changes("assignee", issue.assignee):
+        await perms.require(db, issue.project_id, perms.ASSIGN_ISSUES)
+    if _changes("reporter", issue.reporter):
+        await perms.require(
+            db, issue.project_id, "MODIFY_REPORTER", "You do not have permission to set the reporter of an issue."
+        )
 
     # Validate all possible description writes before applying any other field
     # or recording any history entry. This keeps a rejected update atomic from
@@ -581,7 +638,7 @@ async def _apply_field_updates(
         old_id = issue.assignee.username if issue.assignee else None
         assignee_data = fields["assignee"]
         if assignee_data and assignee_data.get("name"):
-            assignee = await user_service.get_or_create_user(
+            assignee = await user_service.resolve_user_reference(
                 db,
                 display_name=assignee_data.get("displayName") or assignee_data["name"],
                 username=assignee_data["name"],
@@ -618,7 +675,7 @@ async def _apply_field_updates(
         old_id = issue.reporter.username if issue.reporter else None
         reporter_data = fields["reporter"]
         if reporter_data and reporter_data.get("name"):
-            reporter = await user_service.get_or_create_user(
+            reporter = await user_service.resolve_user_reference(
                 db,
                 display_name=reporter_data.get("displayName") or reporter_data["name"],
                 username=reporter_data["name"],
@@ -717,6 +774,7 @@ async def _apply_field_updates(
             )
             component = result.scalar_one_or_none()
             if component is None:
+                await _require_project_admin(db, issue.project_id)
                 component = Component(project_id=issue.project_id, name=comp_name)
                 db.add(component)
                 await db.flush()
@@ -739,6 +797,7 @@ async def _apply_field_updates(
             )
             version = result.scalar_one_or_none()
             if version is None:
+                await _require_project_admin(db, issue.project_id)
                 version = Version(project_id=issue.project_id, name=fv_name)
                 db.add(version)
                 await db.flush()
@@ -761,6 +820,7 @@ async def _apply_field_updates(
             )
             version = result.scalar_one_or_none()
             if version is None:
+                await _require_project_admin(db, issue.project_id)
                 version = Version(project_id=issue.project_id, name=av_name)
                 db.add(version)
                 await db.flush()
@@ -892,6 +952,7 @@ async def _apply_update_ops(
                     )
                     component = result.scalar_one_or_none()
                     if component is None:
+                        await _require_project_admin(db, issue.project_id)
                         component = Component(project_id=issue.project_id, name=comp_name)
                         db.add(component)
                         await db.flush()
@@ -926,6 +987,7 @@ async def _apply_update_ops(
                     )
                     version = result.scalar_one_or_none()
                     if version is None:
+                        await _require_project_admin(db, issue.project_id)
                         version = Version(project_id=issue.project_id, name=fv_name)
                         db.add(version)
                         await db.flush()
@@ -953,6 +1015,7 @@ async def _apply_update_ops(
                     )
                     version = result.scalar_one_or_none()
                     if version is None:
+                        await _require_project_admin(db, issue.project_id)
                         version = Version(project_id=issue.project_id, name=fv_name)
                         db.add(version)
                         await db.flush()
@@ -990,6 +1053,9 @@ async def delete_issue(db: AsyncSession, issue_id_or_key: str) -> bool:
     issue = await get_issue(db, issue_id_or_key)
     if issue is None:
         return False
+    from jira_emulator.services import permission_service as perms
+
+    await perms.require(db, issue.project_id, perms.DELETE_ISSUES)
     await db.delete(issue)
     await db.flush()
     return True
@@ -1175,6 +1241,14 @@ async def format_issue_response(
         "startAt": 0,
     }
 
+    # Related issues the user cannot browse are left out, as in Jira Cloud.
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    visible = await visible_project_ids(db)
+
+    def _visible(related) -> bool:
+        return related is not None and (visible is None or related.project_id in visible)
+
     # -- issue links --
     issuelinks: list[dict] = []
     # outward_links: links where this issue is the stored outward side.
@@ -1183,6 +1257,8 @@ async def format_issue_response(
     # side of the relationship (for example: current issue "is blocked by"
     # the other issue).
     for ol in issue.outward_links:
+        if not _visible(ol.inward_issue):
+            continue
         issuelinks.append(
             {
                 "id": str(ol.id),
@@ -1210,6 +1286,8 @@ async def format_issue_response(
     # side of the relationship (for example: current issue "blocks" the other
     # issue).
     for il in issue.inward_links:
+        if not _visible(il.outward_issue):
+            continue
         issuelinks.append(
             {
                 "id": str(il.id),
@@ -1234,7 +1312,7 @@ async def format_issue_response(
 
     # -- parent --
     parent_ref = None
-    if issue.parent:
+    if issue.parent and _visible(issue.parent):
         parent_ref = {
             "id": str(issue.parent.id),
             "key": issue.parent.key,
@@ -1281,6 +1359,8 @@ async def format_issue_response(
     subtasks_list = []
     if hasattr(issue, "children") and issue.children:
         for child in issue.children:
+            if not _visible(child):
+                continue
             child_type = {
                 "self": f"{base_url}/rest/api/2/issuetype/{child.issue_type_id}",
                 "id": str(child.issue_type_id),

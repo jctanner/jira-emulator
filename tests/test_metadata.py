@@ -66,14 +66,17 @@ async def test_server_info_unauthenticated_permissive_mode(client: httpx.AsyncCl
 
 
 async def test_server_info_unauthenticated_strict_mode(client: httpx.AsyncClient):
-    """In strict auth mode, serverInfo should require credentials like other endpoints."""
+    """In strict mode serverInfo is anonymous, as in Jira Cloud, but bad credentials still get 401."""
     get_settings().AUTH_MODE = "strict"
     try:
         resp = await client.get("/rest/api/2/serverInfo")
-        assert resp.status_code == 401
+        assert resp.status_code == 200
 
         resp_v3 = await client.get("/rest/api/3/serverInfo")
-        assert resp_v3.status_code == 401
+        assert resp_v3.status_code == 200
+
+        bad = await client.get("/rest/api/2/serverInfo", headers={"Authorization": "Basic YWRtaW46d3Jvbmc="})
+        assert bad.status_code == 401
 
         authed_resp = await client.get("/rest/api/2/serverInfo", headers=AUTH_HEADER)
         assert authed_resp.status_code == 200

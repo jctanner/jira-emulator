@@ -92,6 +92,12 @@ async def bulk_fetch(
     if keys:
         conditions.append(func.upper(Issue.key).in_(keys))
     stmt = select(Issue).options(*issue_service._issue_load_options()).where(or_(*conditions)).order_by(Issue.id)
+    # Issues the user cannot browse are treated like missing ones.
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    visible = await visible_project_ids(db)
+    if visible is not None:
+        stmt = stmt.where(Issue.project_id.in_(sorted(visible)))
     issues = (await db.execute(stmt)).scalars().unique().all()
 
     includes = [f for f in field_list if not f.startswith("-")] or ["*navigable"]

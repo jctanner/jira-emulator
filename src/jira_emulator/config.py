@@ -13,14 +13,26 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite+aiosqlite:///data/jira.db"
     HOST: str = "0.0.0.0"
     PORT: int = 8080
-    AUTH_MODE: Literal["permissive", "strict", "none"] = "permissive"
+    # strict (default) validates every credential. permissive and none are
+    # explicit legacy opt-outs for fixtures: they accept unverified identities.
+    AUTH_MODE: Literal["permissive", "strict", "none"] = "strict"
     IMPORT_ON_STARTUP: bool = False
     IMPORT_DIR: str = "/data/import"
     BASE_URL: str = "http://localhost:8080"
     DEFAULT_USER: str = "admin"
     LOG_LEVEL: str = "INFO"
     SEED_DATA: bool = True
+    # Bootstrap admin credentials, applied only when the database is first
+    # seeded (or reset). An existing admin's password and tokens are never
+    # overwritten on restart; rotate them with `jira-emulator admin ...`.
+    # Unset ADMIN_API_TOKEN keeps the legacy well-known default token.
     ADMIN_PASSWORD: str = "admin"
+    ADMIN_API_TOKEN: str | None = None
+    # Opt-in Jira Cloud company-managed project permission schemes. Requires
+    # AUTH_MODE=strict; startup fails otherwise.
+    JIRA_ENFORCE_PROJECT_PERMISSIONS: bool = False
+    # Browser sign-in session lifetime (strict mode).
+    SESSION_MAX_AGE_SECONDS: int = Field(default=12 * 3600, ge=60)
     ATTACHMENT_DIR: str = "/data/attachments"
     DESCRIPTION_MAX_LENGTH: int = Field(
         default=32767,

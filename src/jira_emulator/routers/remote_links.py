@@ -8,7 +8,7 @@ from jira_emulator.auth.middleware import get_current_user
 from jira_emulator.database import get_db
 from jira_emulator.models.remote_link import RemoteLink
 from jira_emulator.models.user import User
-from jira_emulator.services import issue_service
+from jira_emulator.services import issue_service, permission_service
 
 router = APIRouter(prefix="/rest/api/2")
 
@@ -98,6 +98,7 @@ async def create_remote_link(
 ):
     """Create or upsert a remote link on an issue."""
     issue = await _resolve_issue(db, issue_key)
+    await permission_service.require(db, issue.project_id, permission_service.LINK_ISSUES)
     body = await request.json()
     fields = _extract_fields(body)
 
@@ -141,6 +142,7 @@ async def update_remote_link(
 ):
     """Update a remote link by ID (full replacement)."""
     issue = await _resolve_issue(db, issue_key)
+    await permission_service.require(db, issue.project_id, permission_service.LINK_ISSUES)
     link = await _resolve_link(db, issue.id, link_id)
     body = await request.json()
     fields = _extract_fields(body)
@@ -199,6 +201,7 @@ async def delete_remote_link(
 ):
     """Delete a remote link by ID."""
     issue = await _resolve_issue(db, issue_key)
+    await permission_service.require(db, issue.project_id, permission_service.LINK_ISSUES)
     link = await _resolve_link(db, issue.id, link_id)
     await db.delete(link)
     await db.flush()
@@ -214,6 +217,7 @@ async def delete_remote_link_by_global_id(
 ):
     """Delete a remote link by globalId."""
     issue = await _resolve_issue(db, issue_key)
+    await permission_service.require(db, issue.project_id, permission_service.LINK_ISSUES)
     result = await db.execute(
         select(RemoteLink).where(
             RemoteLink.issue_id == issue.id,

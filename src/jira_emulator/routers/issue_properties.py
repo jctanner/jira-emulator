@@ -11,7 +11,7 @@ from jira_emulator.auth.middleware import get_current_user
 from jira_emulator.database import get_db
 from jira_emulator.models.issue_property import IssueProperty
 from jira_emulator.models.user import User
-from jira_emulator.services import issue_service
+from jira_emulator.services import issue_service, permission_service
 from jira_emulator.services.webhook_service import enqueue_event
 
 router = APIRouter(prefix="/rest/api/2")
@@ -84,6 +84,7 @@ async def set_issue_property(
 ):
     """Set the value of an issue property. Returns 201 on create, 200 on update."""
     issue = await _resolve_issue(db, issueIdOrKey)
+    await permission_service.require(db, issue.project_id, permission_service.EDIT_ISSUES)
 
     if len(propertyKey) > MAX_KEY_LENGTH:
         raise HTTPException(
@@ -158,6 +159,7 @@ async def delete_issue_property(
 ):
     """Delete an issue property."""
     issue = await _resolve_issue(db, issueIdOrKey)
+    await permission_service.require(db, issue.project_id, permission_service.EDIT_ISSUES)
     result = await db.execute(
         select(IssueProperty).where(
             IssueProperty.issue_id == issue.id,

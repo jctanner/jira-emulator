@@ -528,6 +528,11 @@
             border: 1px solid #FFD5D2;
         }
 
+        /* Signed-in user in nav */
+        .topnav-user { display: flex; align-items: center; gap: 8px; margin: 0 12px 0 auto; color: var(--ds-text-inverse); font-size: 14px; }
+        .topnav-user .btn-signout { background: transparent; color: var(--ds-text-inverse); border: 1px solid rgba(255,255,255,0.5); border-radius: 3px; padding: 2px 8px; cursor: pointer; font-size: 13px; }
+        .topnav-user .btn-signout:hover { background: rgba(255,255,255,0.15); }
+        .topnav-user + .btn-create { margin-left: 0; }
         /* Create button in nav */
         .btn-create {
             margin-left: auto;
@@ -633,12 +638,24 @@
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5zm0 2.18L18 8v8l-6 3.82L6 16V8l6-3.82z" fill="rgba(255,255,255,0.9)"/><path d="M12 6l-4 2.5v5L12 16l4-2.5v-5L12 6z" fill="rgba(255,255,255,0.9)"/></svg>
             Jira Emulator
         </a>
+        {% if not hide_nav %}
         <ul class="topnav-links">
             <li><a href="/" {% if request.url.path == '/' %}class="active"{% endif %}>Dashboard</a></li>
             <li><a href="/issues" {% if '/issues' in request.url.path %}class="active"{% endif %}>Issues</a></li>
+            {% if request.state.is_admin is not defined or request.state.is_admin %}
             <li><a href="/admin/import" {% if '/admin' in request.url.path %}class="active"{% endif %}>Admin</a></li>
+            {% endif %}
         </ul>
+        {% endif %}
+        {% if not hide_nav %}
+        {% if request.state.user is defined and request.state.user %}
+        <form method="post" action="/logout" class="topnav-user">
+            <span title="Signed in">{{ request.state.user.username }}</span>
+            <button type="submit" class="btn-signout">Sign out</button>
+        </form>
+        {% endif %}
         <button class="btn-create" onclick="openCreateModal()">+ Create</button>
+        {% endif %}
     </nav>
     <div class="page-container">
         {% block content %}{% endblock %}
@@ -834,14 +851,50 @@
         return text;
     }
 
+    // Issue text is written by API clients, so rendered HTML is reduced to an
+    // allowlist before it reaches the page: no scripts, event handlers,
+    // embedded documents or non-http(s) URLs.
+    var SAFE_TAGS = {A:1,B:1,BLOCKQUOTE:1,BR:1,CODE:1,DEL:1,DIV:1,EM:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,HR:1,I:1,
+        IMG:1,LI:1,OL:1,P:1,PRE:1,S:1,SPAN:1,STRONG:1,TABLE:1,TBODY:1,TD:1,TH:1,THEAD:1,TR:1,UL:1,INPUT:1};
+    var SAFE_ATTRS = {href:1,src:1,alt:1,title:1,style:1,class:1,type:1,checked:1,disabled:1,colspan:1,rowspan:1,align:1};
+    function safeUrl(value) {
+        var v = String(value).trim().toLowerCase().replace(/[\u0000-\u0020]/g, '');
+        return /^(https?:|mailto:|\/|#)/.test(v) || !/^[a-z][a-z0-9+.-]*:/.test(v);
+    }
+    function sanitizeHtml(html) {
+        var tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        (function walk(node) {
+            Array.prototype.slice.call(node.childNodes).forEach(function(child) {
+                if (child.nodeType === 8) { child.remove(); return; }
+                if (child.nodeType !== 1) return;
+                if (!SAFE_TAGS[child.tagName]) {
+                    child.replaceWith(document.createTextNode(child.textContent));
+                    return;
+                }
+                if (child.tagName === 'INPUT' && child.getAttribute('type') !== 'checkbox') { child.remove(); return; }
+                Array.prototype.slice.call(child.attributes).forEach(function(attr) {
+                    var name = attr.name.toLowerCase();
+                    if (!SAFE_ATTRS[name] || ((name === 'href' || name === 'src') && !safeUrl(attr.value)) ||
+                        (name === 'style' && /url\(|expression|javascript:/i.test(attr.value))) {
+                        child.removeAttribute(attr.name);
+                    }
+                });
+                if (child.tagName === 'A') child.setAttribute('rel', 'noopener noreferrer');
+                walk(child);
+            });
+        })(tpl.content);
+        return tpl.innerHTML;
+    }
+
     document.addEventListener('DOMContentLoaded', function() {
         document.querySelectorAll('[data-markdown]').forEach(function(el) {
             var text = el.textContent;
             if (isJiraWikiMarkup(text)) {
-                el.innerHTML = jiraWikiToHtml(text);
+                el.innerHTML = sanitizeHtml(jiraWikiToHtml(text));
             } else if (typeof marked !== 'undefined') {
                 marked.setOptions({ breaks: true, gfm: true });
-                el.innerHTML = marked.parse(text);
+                el.innerHTML = sanitizeHtml(marked.parse(text));
             }
         });
     });

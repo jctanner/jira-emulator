@@ -23,9 +23,9 @@ from jira_emulator.schemas.issue import (
     TransitionRequest,
     UpdateIssueRequest,
 )
-from jira_emulator.services import bulkfetch_service, history_service, issue_service
+from jira_emulator.services import bulkfetch_service, history_service, issue_service, permission_service
 from jira_emulator.services.issue_service import _format_rich_field
-from jira_emulator.services.user_service import get_or_create_user
+from jira_emulator.services.user_service import get_or_create_user, resolve_user_reference
 from jira_emulator.services.webhook_service import enqueue_event
 
 logger = logging.getLogger(__name__)
@@ -401,6 +401,8 @@ async def add_comment(
             detail=_jira_error([f"Issue Does Not Exist: {issueIdOrKey}"]),
         )
 
+    await permission_service.require(db, issue.project_id, permission_service.ADD_COMMENTS)
+
     # Ensure author user exists
     author = await get_or_create_user(
         db,
@@ -644,8 +646,14 @@ async def add_watcher(
     username = raw_body.decode("utf-8").strip().strip('"')
     if not username:
         username = current_user.username
+    if username != current_user.username:
+        # Watching yourself needs only Browse; adding others needs Manage watchers.
+        await permission_service.require(db, issue.project_id, permission_service.MANAGE_WATCHERS)
 
-    watcher_user = await get_or_create_user(db, username, username)
+    try:
+        watcher_user = await resolve_user_reference(db, username, username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=_jira_error([str(exc)]))
 
     # Check if already watching
     existing = await db.execute(
@@ -679,6 +687,8 @@ async def remove_watcher(
 
     from jira_emulator.services.user_service import get_user_by_username
 
+    if username != current_user.username:
+        await permission_service.require(db, issue.project_id, permission_service.MANAGE_WATCHERS)
     watcher_user = await get_user_by_username(db, username)
     if watcher_user is None:
         return Response(status_code=204)

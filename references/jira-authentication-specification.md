@@ -388,8 +388,8 @@ For the Jira emulator, implement the following authentication features:
 
 | Mode | Behavior |
 |------|----------|
-| `permissive` (default) | Accept any valid auth header; extract username; auto-create users |
-| `strict` | Validate Basic auth against stored password hashes; validate Bearer tokens against `api_tokens` table |
+| `strict` (default) | Validate Basic auth against stored password hashes or the user's own API tokens; validate Bearer tokens against `api_tokens` table |
+| `permissive` (legacy opt-out) | Accept any valid auth header; extract username; auto-create users |
 | `none` | No auth required; all requests use default anonymous user |
 
 ### Database Schema Additions for Auth

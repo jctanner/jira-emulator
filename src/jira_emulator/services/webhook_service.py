@@ -292,6 +292,13 @@ async def enqueue_event(
             continue
         if webhook.project_id is not None and webhook.project_id != project_id:
             continue
+        if webhook.kind == "dynamic":
+            # A dynamic webhook delivers only what its owner may browse
+            # (registrations made before enforcement, or by demoted users).
+            from jira_emulator.services.permission_service import BROWSE_PROJECTS, user_has
+
+            if not await user_has(db, webhook.owner_user_id, project_id, BROWSE_PROJECTS):
+                continue
         if webhook.jql_filter and issue_fields is not None and not _jql_matches(webhook.jql_filter, issue_fields):
             continue
         fields = _json(webhook.field_ids_filter, []) or []

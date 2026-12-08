@@ -55,6 +55,15 @@ class RequestAudit:
             self._entries.clear()
 
 
+_CREDENTIAL_PATH_SUFFIXES = ("/rest/auth/1/session", "/myself/password", "/user/password", "/rest/pat/latest/tokens")
+
+
+def _carries_credentials(path: str) -> bool:
+    """Bodies that hold passwords or tokens are never kept (user create carries a password too)."""
+    path = path.rstrip("/")
+    return path.endswith(_CREDENTIAL_PATH_SUFFIXES) or path in ("/rest/api/2/user", "/rest/api/3/user")
+
+
 def _basic_auth_user(headers: dict[bytes, bytes]) -> str | None:
     """Return the username from a Basic Authorization header, if any."""
     value = headers.get(b"authorization", b"").decode("latin-1")
@@ -126,6 +135,8 @@ class RequestAuditMiddleware:
                     "content_type": headers.get(b"content-type", b"").decode("latin-1"),
                     "body_bytes": size,
                     "body_truncated": size > len(body),
-                    "body": body.decode("utf-8", errors="replace"),
+                    "body": "[redacted: credentials]"
+                    if _carries_credentials(path)
+                    else body.decode("utf-8", errors="replace"),
                 }
             )
