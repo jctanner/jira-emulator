@@ -75,7 +75,12 @@ administrator still uses the well-known default password or token, or when
 never logged.
 
 A reset wipes all users, including bots and their tokens; it recreates only
-the bootstrap administrator from the configuration.
+the bootstrap administrator from the configuration. While
+`JIRA_ENFORCE_PROJECT_PERMISSIONS=true` a reset that would rebuild the
+administrator from well-known default configuration is refused with 409
+before anything is dropped; rotate the configuration or the credentials
+first. A snapshot restore whose credentials the gate refuses answers 409
+with the reason (sessions are cleared either way).
 
 ## Enrolment, rotation and recovery
 
@@ -111,7 +116,9 @@ and lives in memory: a restart, reset or restore signs everyone out.
 the emulator's own origin or `BASE_URL` are rejected (CSRF) — including
 `/login` and `/logout`, so a foreign page can neither sign a victim into an
 attacker's account nor force a sign-out. Pages and forms act as the signed-in
-user, so issues created in the UI have that reporter.
+user, so issues created in the UI have that reporter. Behind a TLS-terminating
+proxy, set `BASE_URL` to the public https origin, or the emulator sees `http`
+and rejects every same-origin form post.
 
 Browser hardening in strict mode:
 

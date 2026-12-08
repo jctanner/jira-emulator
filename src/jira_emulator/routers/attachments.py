@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from jira_emulator.auth.middleware import get_current_user
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
+from jira_emulator.http_utils import disposition_filename
 from jira_emulator.models.attachment import Attachment
 from jira_emulator.models.user import User
 from jira_emulator.services import history_service, issue_service, permission_service
@@ -34,11 +35,6 @@ async def _project_of(db: AsyncSession, att: Attachment) -> int:
     from jira_emulator.models.issue import Issue
 
     return (await db.execute(select(Issue.project_id).where(Issue.id == att.issue_id))).scalar_one()
-
-
-def _disposition_filename(filename: str) -> str:
-    """Quote a filename for a Content-Disposition header value."""
-    return filename.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
 
 
 async def _can_see(db: AsyncSession, att: Attachment) -> bool:
@@ -282,7 +278,7 @@ async def get_attachment_content(
         media_type=att.mime_type,
         filename=att.filename,
         headers={
-            "Content-Disposition": f'attachment; filename="{_disposition_filename(att.filename)}"',
+            "Content-Disposition": f'attachment; filename="{disposition_filename(att.filename)}"',
             **UNTRUSTED_CONTENT_HEADERS,
         },
     )

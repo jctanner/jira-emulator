@@ -19,6 +19,7 @@ from jira_emulator import __version__
 from jira_emulator.adf import adf_to_markdown, is_adf
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
+from jira_emulator.http_utils import disposition_filename
 from jira_emulator.models.api_token import ApiToken
 from jira_emulator.models.attachment import Attachment
 from jira_emulator.models.comment import Comment
@@ -49,12 +50,6 @@ from jira_emulator.services.snapshot_service import (
     restore_snapshot,
 )
 from jira_emulator.web.auth import safe_next, web_access, web_actor
-
-
-def _disposition_filename(filename: str) -> str:
-    """Quote a filename for a Content-Disposition header value."""
-    return filename.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
-
 
 logger = logging.getLogger(__name__)
 
@@ -1038,6 +1033,50 @@ async def delete_issue_web(
 # ---------------------------------------------------------------------------
 # POST /issue/{key}/rollback/{history_id} — Rollback to a history point
 # ---------------------------------------------------------------------------
+async def _apply_rollback_entries(db: AsyncSession, issue: Issue, newer_entries: list) -> None:
+    """Undo each history entry newest-first (used by the rollback route)."""
+
+    rolled_back_fields = set()
+    for entry in newer_entries:
+        field = entry.field
+        if field in rolled_back_fields:
+            continue
+        rolled_back_fields.add(field)
+
+        if field == "summary":
+            issue.summary = entry.from_value or ""
+        elif field == "description":
+            issue.description = entry.from_value
+        elif field == "status":
+            if entry.from_value:
+                result = await db.execute(select(Status).where(Status.name == entry.from_value))
+                status = result.scalar_one_or_none()
+                if status:
+                    issue.status_id = status.id
+        elif field == "priority":
+            if entry.from_value:
+                result = await db.execute(select(Priority).where(Priority.name == entry.from_value))
+                priority = result.scalar_one_or_none()
+                if priority:
+                    issue.priority_id = priority.id
+            else:
+                issue.priority_id = None
+        elif field == "assignee":
+            if entry.from_value:
+                username = entry.from_id or slugify_username(entry.from_value)
+                user = await user_service.resolve_user_reference(db, entry.from_value, username)
+                issue.assignee_id = user.id
+            else:
+                issue.assignee_id = None
+        elif field == "reporter":
+            if entry.from_value:
+                username = entry.from_id or slugify_username(entry.from_value)
+                user = await user_service.resolve_user_reference(db, entry.from_value, username)
+                issue.reporter_id = user.id
+            else:
+                issue.reporter_id = None
+
+
 @router.post("/issue/{key}/rollback/{history_id}")
 async def rollback_issue_web(
     key: str,
@@ -1045,7 +1084,6 @@ async def rollback_issue_web(
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Rollback an issue to a previous history point by reversing newer changes."""
-    from jira_emulator.services.user_service import slugify_username
 
     issue = await issue_service.get_issue(db, key)
     if not issue:
@@ -1090,47 +1128,15 @@ async def rollback_issue_web(
         if field in touched:
             await permission_service.require(db, issue.project_id, needed)
 
-    rolled_back_fields = set()
-
-    # Walk entries in reverse chronological order and undo each change
-    for entry in newer_entries:
-        field = entry.field
-        if field in rolled_back_fields:
-            continue
-        rolled_back_fields.add(field)
-
-        if field == "summary":
-            issue.summary = entry.from_value or ""
-        elif field == "description":
-            issue.description = entry.from_value
-        elif field == "status":
-            if entry.from_value:
-                result = await db.execute(select(Status).where(Status.name == entry.from_value))
-                status = result.scalar_one_or_none()
-                if status:
-                    issue.status_id = status.id
-        elif field == "priority":
-            if entry.from_value:
-                result = await db.execute(select(Priority).where(Priority.name == entry.from_value))
-                priority = result.scalar_one_or_none()
-                if priority:
-                    issue.priority_id = priority.id
-            else:
-                issue.priority_id = None
-        elif field == "assignee":
-            if entry.from_value:
-                username = entry.from_id or slugify_username(entry.from_value)
-                user = await user_service.resolve_user_reference(db, entry.from_value, username)
-                issue.assignee_id = user.id
-            else:
-                issue.assignee_id = None
-        elif field == "reporter":
-            if entry.from_value:
-                username = entry.from_id or slugify_username(entry.from_value)
-                user = await user_service.resolve_user_reference(db, entry.from_value, username)
-                issue.reporter_id = user.id
-            else:
-                issue.reporter_id = None
+    try:
+        await _apply_rollback_entries(db, issue, newer_entries)
+    except ValueError as exc:
+        await db.rollback()
+        return HTMLResponse(
+            f"<h1>Cannot roll back</h1><p>{escape(str(exc))}</p>"
+            f"<p><a href='/issue/{escape(key)}'>Back to issue</a></p>",
+            status_code=400,
+        )
 
     # Record a rollback history entry
     await history_service.record_change(
@@ -1373,7 +1379,7 @@ async def view_attachment_web(
         media_type=att.mime_type,
         filename=att.filename,
         headers={
-            "Content-Disposition": f'inline; filename="{_disposition_filename(att.filename)}"',
+            "Content-Disposition": f'inline; filename="{disposition_filename(att.filename)}"',
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
         },

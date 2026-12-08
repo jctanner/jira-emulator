@@ -237,6 +237,24 @@ async def reset_database(
     current_user: User = Depends(_authenticate_reset_request),
 ):
     """Reset the database: drop all tables, recreate, and reseed."""
+    from jira_emulator.services.bootstrap_service import reset_would_recreate_well_known_credentials
+
+    settings = get_settings()
+    # A reset rebuilds the administrator from configuration. Refuse before
+    # dropping anything if that would recreate well-known credentials while
+    # enforcement is on (the startup gate would otherwise fire mid-reset).
+    if settings.JIRA_ENFORCE_PROJECT_PERMISSIONS and reset_would_recreate_well_known_credentials(settings):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "errorMessages": [
+                    "Refusing to reset: the database would be recreated with well-known administrator "
+                    "credentials while JIRA_ENFORCE_PROJECT_PERMISSIONS=true. Set ADMIN_PASSWORD and "
+                    "ADMIN_API_TOKEN (or rotate with 'jira-emulator admin ...') first."
+                ],
+                "errors": {},
+            },
+        )
     async with request.app.state.database_operation_lock:
         engine = get_engine()
         async with engine.begin() as conn:
@@ -246,7 +264,7 @@ async def reset_database(
         factory = get_session_factory()
         async with factory() as session:
             await load_seed_data(session)
-        await reinitialize_identity(get_settings())
+        await reinitialize_identity(settings)
 
     return {"message": "Database reset successfully"}
 
@@ -325,7 +343,15 @@ async def post_restore(name: str, current_user: User = Depends(require_admin)):
     # restored file.
     await get_engine().dispose()
     # Older snapshots predate the role tables or have no administrator.
-    await reinitialize_identity(get_settings())
+    # The bootstrap gate may refuse the restored credentials; sessions are
+    # cleared either way, and the operator gets a clear error instead of a 500.
+    try:
+        await reinitialize_identity(get_settings())
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"errorMessages": [f"Snapshot restored, but: {exc}"], "errors": {}},
+        )
     return {"message": "Snapshot restored.", **info}
 
 

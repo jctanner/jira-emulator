@@ -68,7 +68,12 @@ _CREDENTIAL_PATH_SUFFIXES = (
 def _carries_credentials(path: str) -> bool:
     """Bodies that hold passwords or tokens are never kept (user create carries a password too)."""
     path = path.rstrip("/")
-    return path.endswith(_CREDENTIAL_PATH_SUFFIXES) or path in ("/rest/api/2/user", "/rest/api/3/user")
+    return (
+        path.endswith(_CREDENTIAL_PATH_SUFFIXES)
+        # Webhook registration *and* item updates carry a signing secret.
+        or path.startswith("/rest/webhooks/1.0/webhook")
+        or path in ("/rest/api/2/user", "/rest/api/3/user")
+    )
 
 
 def _basic_auth_user(headers: dict[bytes, bytes]) -> str | None:

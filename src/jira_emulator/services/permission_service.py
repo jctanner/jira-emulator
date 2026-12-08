@@ -11,8 +11,10 @@ reads fail closed without every call site remembering to filter:
 * project lookups and lists hide unbrowsable projects;
 * mutations call :func:`require` with the permission they need.
 
-Without a context (enforcement off, legacy auth modes, background workers)
-everything is allowed, as before. Global administrators are granted every
+Without a context, enforcement off and legacy auth modes allow everything,
+as before; with enforcement *on* a missing context denies (fail closed), so
+a route that forgets its auth dependency can never widen access. Global
+administrators are granted every
 project permission (an emulator simplification; Jira Cloud would need a
 scheme grant). ``GET /mypermissions`` uses the same evaluator.
 

@@ -44,13 +44,17 @@ def safe_next(next_url: str | None) -> str:
     return next_url
 
 
-def _origin_key(source: str) -> tuple[str, str, int]:
-    """(scheme, hostname, effective port) of an Origin/Referer value."""
-    parts = urlsplit(source)
-    port = parts.port
-    if port is None:
-        port = 443 if parts.scheme == "https" else 80
-    return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
+def _origin_key(source: str) -> tuple[str, str, int] | None:
+    """(scheme, hostname, effective port) of an Origin/Referer value, or None if unparseable."""
+    try:
+        parts = urlsplit(source)
+        port = parts.port
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+        return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
+    except ValueError:
+        # Malformed port or bracket syntax: treat as a foreign origin.
+        return None
 
 
 def _same_origin(request: Request) -> bool:
@@ -64,7 +68,9 @@ def _same_origin(request: Request) -> bool:
     base = urlsplit(get_settings().BASE_URL)
     if base.scheme and base.hostname:
         allowed.add(_origin_key(get_settings().BASE_URL))
-    return _origin_key(source) in allowed
+    allowed.discard(None)
+    key = _origin_key(source)
+    return key is not None and key in allowed
 
 
 async def web_access(request: Request, db: AsyncSession = Depends(get_db, scope="function")) -> None:

@@ -27,7 +27,7 @@ class Session:
 _sessions: dict[str, Session] = {}
 
 
-def create_session(user_id: int, max_age_seconds: int, epoch: int = 0) -> str:
+def create_session(user_id: int, max_age_seconds: int, epoch: int) -> str:
     session_id = secrets.token_urlsafe(32)
     _sessions[session_id] = Session(user_id=user_id, expires_at=time.time() + max_age_seconds, epoch=epoch)
     return session_id

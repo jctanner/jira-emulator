@@ -336,6 +336,31 @@ async def test_strict_without_enforcement_does_not_create_users_implicitly(stric
     assert (await strict_client.get("/rest/api/2/user?username=ghost-user", headers=STRICT_ADMIN)).status_code == 404
 
 
+async def _dynamic_link_webhook(db, owner_id: int, url: str) -> None:
+    """Insert a dynamic webhook subscribed to link events.
+
+    The registration API does not offer ``issuelink_created`` to dynamic
+    webhooks, so a legacy/imported registration is constructed directly —
+    exactly the pre-enforcement state the delivery filter exists for.
+    """
+    import json as _json
+    from datetime import datetime, timedelta
+
+    from jira_emulator.models.webhook import Webhook
+
+    db.add(
+        Webhook(
+            kind="dynamic",
+            owner_user_id=owner_id,
+            url=url,
+            events=_json.dumps(["issuelink_created"]),
+            jql_filter="",
+            expires_at=datetime.utcnow() + timedelta(days=30),
+        )
+    )
+    await db.flush()
+
+
 async def test_webhook_link_events_do_not_leak_the_hidden_side(tmp_path):
     """A dynamic webhook owner who cannot browse one side gets no link event at all."""
     from jira_emulator.database import get_session_factory
@@ -344,29 +369,33 @@ async def test_webhook_link_events_do_not_leak_the_hidden_side(tmp_path):
     url = f"sqlite+aiosqlite:///{tmp_path}/jira.db"
     async with app_client(**STRICT_ADMIN_ENV, DATABASE_URL=url) as client:
         data = await _setup(client)
-        resp = await client.post(
-            "/rest/api/2/webhook",
-            headers=DRAFT,
-            json={
-                "url": "https://example.test/hook",
-                "webhooks": [{"jqlFilter": "", "events": ["issuelink_created"]}],
-            },
-        )
-        assert resp.status_code == 200, resp.text
+        # Find the admin user id for the positive control.
+        async with get_session_factory()() as db:
+            from jira_emulator.models.user import User
+
+            admin_id = (await db.execute(select(User.id).where(User.username == "admin"))).scalar_one()
+            await _dynamic_link_webhook(db, data["draft"], "https://example.test/draft-hook")
+            await _dynamic_link_webhook(db, admin_id, "https://example.test/admin-hook")
+            await db.commit()
     async with app_client(DATABASE_URL=url, **ENFORCED) as client:
+        # _setup already links rfe[0] <-> eng[0]; use rfe[1] so this is a
+        # fresh link (a duplicate link returns 201 without enqueuing).
         link = await client.post(
             "/rest/api/2/issueLink",
             headers=ADMIN,
             json={
                 "type": {"name": "Blocks"},
-                "inwardIssue": {"key": data["rfe"][0]},
+                "inwardIssue": {"key": data["rfe"][1]},
                 "outwardIssue": {"key": data["eng"][0]},
             },
         )
         assert link.status_code == 201, link.text
         async with get_session_factory()() as db:
-            payloads = [row.payload for row in (await db.execute(select(WebhookOutbox))).scalars()]
-    assert payloads == []
+            rows = list((await db.execute(select(WebhookOutbox))).scalars())
+    # The draft bot (cannot browse RHOAIENG) receives nothing...
+    assert all("draft-hook" not in row.url for row in rows), [row.url for row in rows]
+    # ...while the unrestricted admin owner does: the outbox is not simply empty.
+    assert any("admin-hook" in row.url for row in rows), [row.url for row in rows]
 
 
 async def test_linking_requires_link_issues_in_both_projects(enforced):
@@ -393,3 +422,39 @@ async def test_linking_requires_link_issues_in_both_projects(enforced):
     # An administrator (unrestricted) can link.
     allowed = await client.post("/rest/api/2/issueLink", headers=ADMIN, json=body)
     assert allowed.status_code == 201
+
+
+async def test_delivery_recheck_uses_the_persisted_project_scope(enforced):
+    """The outbox row's project scope drives delivery-time re-authorization.
+
+    Covers the case the body cannot: an event whose payload names no live
+    issue (e.g. attachment_deleted) must still be re-checked against the
+    event's project, which is persisted on the row.
+    """
+    client, data = enforced
+    from jira_emulator.database import get_session_factory
+    from jira_emulator.models.issue import Issue
+    from jira_emulator.models.webhook import WebhookOutbox
+    from jira_emulator.services.webhook_service import recipient_may_receive
+
+    async with get_session_factory()() as db:
+        hidden_project = (await db.execute(select(Issue.project_id).where(Issue.key == data["eng"][0]))).scalar_one()
+        draft_id = data["draft"]
+        row = WebhookOutbox(
+            id="recheck-probe",
+            owner_user_id=draft_id,
+            project_id=hidden_project,
+            url="https://example.test/hook",
+            event="attachment_deleted",
+            payload="",  # excludeBody-style row: no references in the body
+        )
+        db.add(row)
+        await db.flush()
+        # No payload references: only the persisted project decides.
+        assert not await recipient_may_receive(db, draft_id, {}, row.project_id)
+        # An unrestricted owner passes the same check.
+        from jira_emulator.models.user import User
+
+        admin_id = (await db.execute(select(User.id).where(User.username == "admin"))).scalar_one()
+        assert await recipient_may_receive(db, admin_id, {}, row.project_id)
+        await db.rollback()

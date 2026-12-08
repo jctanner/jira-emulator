@@ -389,9 +389,10 @@ async def my_permissions(
         entry = _permission_entry(key)
         if key in perms.GLOBAL_PERMISSIONS:
             have = admin if key in ("ADMINISTER", "SYSTEM_ADMIN") else True
-        elif not perms.enforcement_enabled() or ctx is None or ctx.unrestricted:
+        elif not perms.enforcement_enabled() or ctx.unrestricted:
             # Enforcement off keeps the legacy answer: every authenticated
-            # user holds every project permission.
+            # user holds every project permission. With enforcement on and
+            # no context the evaluation below answers False (fail closed).
             have = True
         else:
             have = False

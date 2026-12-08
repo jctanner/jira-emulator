@@ -30,7 +30,9 @@ def _checkpw(secret: str, password_hash: str) -> bool:
 
 
 def hash_password(password: str) -> str:
-    """Hash a plaintext password with bcrypt."""
+    """Hash a plaintext password with bcrypt (limited to 72 bytes by bcrypt)."""
+    if len(password.encode("utf-8")) > _BCRYPT_MAX_SECRET_BYTES:
+        raise ValueError(f"Passwords are limited to {_BCRYPT_MAX_SECRET_BYTES} bytes.")
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
@@ -45,7 +47,9 @@ def generate_token() -> str:
 
 
 def hash_token(raw_token: str) -> str:
-    """Hash a raw API token with bcrypt for storage."""
+    """Hash a raw API token with bcrypt (limited to 72 bytes, like passwords)."""
+    if len(raw_token.encode("utf-8")) > _BCRYPT_MAX_SECRET_BYTES:
+        raise ValueError(f"API tokens are limited to {_BCRYPT_MAX_SECRET_BYTES} bytes.")
     return bcrypt.hashpw(raw_token.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 

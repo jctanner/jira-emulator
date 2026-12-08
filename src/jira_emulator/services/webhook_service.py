@@ -38,34 +38,48 @@ def _jql_matches(jql: str, fields: dict) -> bool:
 
 
 _ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+# urlContext keys whose values are issue keys (as opposed to ids, property
+# keys or attachment ids, which are never issue references).
+_ISSUE_KEY_CONTEXT_KEYS = {"issue.key", "sourceIssue.key", "destinationIssue.key"}
 
 
 def _referenced_issue_keys(payload: dict) -> set[str]:
-    """Issue keys named in a webhook payload (urlContext values)."""
+    """Issue keys named in a webhook payload's urlContext."""
     keys = set()
-    for value in (payload.get("urlContext") or {}).values():
-        if isinstance(value, str) and _ISSUE_KEY_RE.match(value):
+    for name, value in (payload.get("urlContext") or {}).items():
+        if name in _ISSUE_KEY_CONTEXT_KEYS and isinstance(value, str) and _ISSUE_KEY_RE.match(value):
             keys.add(value)
     return keys
 
 
+def _payload_issue_id(value: object) -> int | None:
+    """A structurally known issue id (ascii digits, int64-safe), else None."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 18:
+        return int(value)
+    return None
+
+
 def _referenced_issue_ids(payload: dict) -> set[int]:
-    """Issue ids named anywhere in a webhook payload (links carry both sides)."""
+    """Issue ids named by the *known structural* slots of a webhook payload.
+
+    Only ``issue.id`` and ``issueLink.sourceIssueId``/``destinationIssueId``
+    are consulted — never arbitrary nested values (e.g. an issue property's
+    user-supplied JSON), which must not influence authorization.
+    """
     ids = set()
-
-    def walk(node) -> None:
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if k in ("sourceIssueId", "destinationIssueId", "issueId") and str(v).isdigit():
-                    ids.add(int(v))
-                elif k == "issue" and isinstance(v, dict) and str(v.get("id", "")).isdigit():
-                    ids.add(int(v["id"]))
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
-
-    walk(payload)
+    issue = payload.get("issue")
+    if isinstance(issue, dict):
+        found = _payload_issue_id(issue.get("id"))
+        if found is not None:
+            ids.add(found)
+    link = payload.get("issueLink")
+    if isinstance(link, dict):
+        for name in ("sourceIssueId", "destinationIssueId"):
+            found = _payload_issue_id(link.get(name))
+            if found is not None:
+                ids.add(found)
     return ids
 
 
@@ -351,6 +365,8 @@ async def enqueue_event(
         if webhook.project_id is not None and webhook.project_id != project_id:
             continue
         if webhook.kind == "dynamic" and (
+            # Ownerless dynamic rows (owner deleted; the FK is SET NULL) can
+            # never be re-authorized, in any mode.
             webhook.owner_user_id is None
             or not await recipient_may_receive(db, webhook.owner_user_id, payload, project_id)
         ):
@@ -387,6 +403,7 @@ async def enqueue_event(
             id=str(uuid.uuid4()),
             webhook_id=first.id,
             owner_user_id=first.owner_user_id,
+            project_id=project_id,
             url=url,
             event=event,
             payload=serialized,

@@ -411,14 +411,14 @@ async def test_enforcement_refuses_well_known_admin_credentials(tmp_path):
     # A volume bootstrapped with the default password and token.
     async with app_client(AUTH_MODE="strict", DATABASE_URL=db_url):
         pass
-    with pytest.raises(RuntimeError, match="refuses to start"):
+    with pytest.raises(RuntimeError, match="refuses to run"):
         async with app_client(AUTH_MODE="strict", JIRA_ENFORCE_PROJECT_PERMISSIONS="true", DATABASE_URL=db_url):
             pass
     # A strong password alone is not enough while the default token is active.
     db2 = f"sqlite+aiosqlite:///{tmp_path}/jira2.db"
     async with app_client(AUTH_MODE="strict", DATABASE_URL=db2, ADMIN_PASSWORD="a-strong-password"):
         pass
-    with pytest.raises(RuntimeError, match="refuses to start"):
+    with pytest.raises(RuntimeError, match="refuses to run"):
         async with app_client(
             AUTH_MODE="strict",
             JIRA_ENFORCE_PROJECT_PERMISSIONS="true",
@@ -451,3 +451,79 @@ async def test_every_route_declares_an_authenticating_dependency():
         deps = [route.dependant.call] + [d.call for d in route.dependant.dependencies]
         names = {getattr(d, "__name__", "") for d in deps}
         assert names & authenticators, f"{path} has no authenticating dependency: {names}"
+
+
+async def test_reset_refused_under_enforcement_with_default_config(tmp_path):
+    """Reset must not recreate well-known credentials under enforcement.
+
+    The hazard: credentials rotated with the CLI (so the volume is strong
+    and enforcement starts) while the *configuration* still holds the
+    defaults, which a reset would rebuild the administrator from.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/jira.db"
+    # Phase 1: plain strict with default configuration, then rotate via the CLI.
+    async with app_client(AUTH_MODE="strict", DATABASE_URL=db_url):
+        pass
+    r = _cli(db_url, "set-password", "admin", "--password-stdin", stdin="rotated-admin\n")
+    assert r.returncode == 0, r.stderr
+    r = _cli(db_url, "revoke-token", "admin", "--all")
+    assert r.returncode == 0, r.stderr
+    # Phase 2: enforcement starts (the volume's credentials are strong)...
+    rotated = basic("admin", "rotated-admin")
+    async with app_client(AUTH_MODE="strict", JIRA_ENFORCE_PROJECT_PERMISSIONS="true", DATABASE_URL=db_url) as client:
+        assert (await client.get("/rest/api/2/myself", headers=rotated)).status_code == 200
+        # ...but a reset would rebuild the administrator from the default
+        # configuration, so it must be refused before any table is dropped.
+        resp = await client.post("/api/admin/reset", headers=rotated)
+        assert resp.status_code == 409
+        assert "well-known" in resp.text
+        # The database is untouched: the rotated password still works.
+        assert (await client.get("/rest/api/2/myself", headers=rotated)).status_code == 200
+
+
+async def test_webhook_secret_update_body_is_redacted_from_the_audit(strict_client):
+    """Both webhook registration and update bodies carry a signing secret."""
+    create = await strict_client.post(
+        "/rest/webhooks/1.0/webhook",
+        headers={**ADMIN, "Content-Type": "application/json"},
+        json={
+            "name": "hook",
+            "url": "https://example.test/hook",
+            "events": ["jira:issue_created"],
+            "secret": "top-secret-1",
+        },
+    )
+    assert create.status_code in (200, 201), create.text
+    webhook_id = create.json()["self"].rstrip("/").split("/")[-1]
+    update = await strict_client.put(
+        f"/rest/webhooks/1.0/webhook/{webhook_id}",
+        headers={**ADMIN, "Content-Type": "application/json"},
+        json={
+            "name": "hook",
+            "url": "https://example.test/hook2",
+            "events": ["jira:issue_updated"],
+            "secret": "top-secret-2",
+        },
+    )
+    assert update.status_code in (200, 204), update.text
+    audit = (await strict_client.get("/api/admin/requests", headers=ADMIN)).json()
+    bodies = " ".join(str(e.get("body")) for e in audit["requests"])
+    assert "top-secret-1" not in bodies and "top-secret-2" not in bodies
+
+
+async def test_attachment_filename_cannot_escape_the_directory(strict_client):
+    key = (
+        await strict_client.post(
+            "/rest/api/2/issue",
+            headers=ADMIN,
+            json={"fields": {"project": {"key": "RHAIRFE"}, "issuetype": {"name": "Task"}, "summary": "fn"}},
+        )
+    ).json()["key"]
+    resp = await strict_client.post(
+        f"/rest/api/2/issue/{key}/attachments",
+        headers=ADMIN,
+        files={"file": ("../../evil.txt", b"content", "text/plain")},
+    )
+    assert resp.status_code == 200, resp.text
+    att = resp.json()[0]
+    assert "/" not in att["filename"] and att["filename"] == "evil.txt"

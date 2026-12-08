@@ -124,42 +124,84 @@ def _has_default_password(user: User) -> bool:
 
 
 async def _has_default_token(db: AsyncSession, user: User) -> bool:
+    # Tokens with an unknown (null) prefix are included, matching what
+    # authentication accepts.
     tokens = (
         await db.execute(
             select(ApiToken).where(
                 ApiToken.user_id == user.id,
                 ApiToken.active.is_(True),
-                ApiToken.token_prefix == DEFAULT_API_TOKEN[:8],
             )
         )
     ).scalars()
     return any(auth_service.verify_token_hash(DEFAULT_API_TOKEN, t.token_hash) for t in tokens)
 
 
+async def _active_admins(db: AsyncSession) -> list[User]:
+    from jira_emulator.models.role import ADMIN_ROLE, Role, UserRole
+
+    return list(
+        (
+            await db.execute(
+                select(User)
+                .join(UserRole, UserRole.user_id == User.id)
+                .join(Role, Role.id == UserRole.role_id)
+                .where(Role.name == ADMIN_ROLE, User.active.is_(True))
+                .order_by(User.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+async def well_known_admin_credentials(db: AsyncSession) -> list[str]:
+    """Descriptions of well-known credentials held by *any* active administrator.
+
+    The startup gate refuses enforcement while any of these are live: an
+    administrator anyone can impersonate makes the whole permission model
+    meaningless.
+    """
+    findings: list[str] = []
+    for admin in await _active_admins(db):
+        if _has_default_password(admin):
+            findings.append(f"administrator '{admin.username}' still uses the well-known default password")
+        if await _has_default_token(db, admin):
+            findings.append(f"administrator '{admin.username}' still uses the well-known default API token")
+    return findings
+
+
+def reset_would_recreate_well_known_credentials(settings) -> bool:
+    """Would a reset (which rebuilds the admin from configuration) recreate
+    well-known credentials? Used to refuse the reset before any table is
+    dropped, so the gate can never fire on a half-reset database."""
+    if settings.ADMIN_PASSWORD == DEFAULT_ADMIN_PASSWORD:
+        return True
+    return not settings.ADMIN_API_TOKEN or settings.ADMIN_API_TOKEN == DEFAULT_API_TOKEN
+
+
+GATE_MESSAGE = (
+    "JIRA_ENFORCE_PROJECT_PERMISSIONS=true refuses to run while an administrator uses well-known "
+    "credentials. Rotate them with 'jira-emulator admin set-password' and 'jira-emulator admin "
+    "revoke-token', or set ADMIN_PASSWORD / ADMIN_API_TOKEN in the environment, then restart."
+)
+
+
 async def _report_credentials(db: AsyncSession, settings) -> None:
     """Warn about well-known or unapplied bootstrap credentials, without values.
 
     With project permission enforcement on, well-known credentials are not
-    merely warned about: an administrator that anyone can impersonate makes
-    the whole permission model meaningless, so startup fails instead.
+    merely warned about: startup fails instead (see well_known_admin_credentials).
     """
+    if settings.JIRA_ENFORCE_PROJECT_PERMISSIONS:
+        findings = await well_known_admin_credentials(db)
+        if findings:
+            raise RuntimeError("; ".join(findings) + ". " + GATE_MESSAGE)
     user = (await db.execute(select(User).where(User.username == settings.DEFAULT_USER))).scalar_one_or_none()
     if user is None or not await auth_service.is_admin(db, user):
         return
     default_password = _has_default_password(user)
     default_token = await _has_default_token(db, user)
-    if settings.JIRA_ENFORCE_PROJECT_PERMISSIONS and (default_password or default_token):
-        which = []
-        if default_password:
-            which.append("the well-known default password")
-        if default_token:
-            which.append("the well-known default API token")
-        raise RuntimeError(
-            "JIRA_ENFORCE_PROJECT_PERMISSIONS=true refuses to start while the administrator still uses "
-            + " and ".join(which)
-            + ". Rotate them with 'jira-emulator admin set-password' and 'jira-emulator admin "
-            "revoke-token' (or set ADMIN_PASSWORD / ADMIN_API_TOKEN before the first start), then restart."
-        )
     if default_password:
         logger.warning(
             "Administrator '%s' still has the well-known default password; rotate it with "
@@ -184,11 +226,18 @@ async def _report_credentials(db: AsyncSession, settings) -> None:
 
 
 async def reinitialize_identity(settings) -> None:
-    """After a reset or snapshot restore: create missing tables, ensure an admin, drop sessions."""
+    """After a reset or snapshot restore: create missing tables, ensure an admin, drop sessions.
+
+    The bootstrap gate may raise (enforcement + well-known credentials);
+    sessions are cleared regardless, so no stale session survives an
+    identity change even when the gate fires.
+    """
     from jira_emulator.auth.sessions import clear_sessions
     from jira_emulator.database import get_session_factory, init_db
 
-    await init_db()
-    async with get_session_factory()() as db:
-        await ensure_bootstrap_admin(db, settings)
-    clear_sessions()
+    try:
+        await init_db()
+        async with get_session_factory()() as db:
+            await ensure_bootstrap_admin(db, settings)
+    finally:
+        clear_sessions()

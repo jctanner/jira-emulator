@@ -130,23 +130,40 @@ async def lifespan(app: FastAPI):
                         # Re-authorize dynamic deliveries at send time: a
                         # grant removed after the event was queued (or an
                         # enforcement-enabled restart) must stop the delivery.
-                        if row.owner_user_id is not None and row.payload:
+                        # The event's project is persisted on the row, so the
+                        # check does not depend on the payload body.
+                        if row.owner_user_id is not None:
                             from jira_emulator.services.webhook_service import recipient_may_receive
 
-                            async with factory() as db:
-                                try:
-                                    payload = json.loads(row.payload) if row.payload else {}
-                                except ValueError:
-                                    payload = {}
-                                fresh_row = await db.get(WebhookOutbox, row.id)
-                                if fresh_row is None or not await recipient_may_receive(
-                                    db, row.owner_user_id, payload, None
-                                ):
-                                    if fresh_row is not None:
+                            try:
+                                async with factory() as db:
+                                    try:
+                                        payload = json.loads(row.payload) if row.payload else {}
+                                    except ValueError:
+                                        payload = {}
+                                    fresh_row = await db.get(WebhookOutbox, row.id)
+                                    if fresh_row is None:
+                                        continue
+                                    if not await recipient_may_receive(db, row.owner_user_id, payload, row.project_id):
                                         fresh_row.state = "dropped"
                                         fresh_row.last_error = "recipient no longer authorized"
                                         await db.commit()
-                                    continue
+                                        logging.getLogger(__name__).info(
+                                            "Dropped queued webhook %s (%s): the recipient is no longer "
+                                            "authorized to see it",
+                                            row.id,
+                                            row.event,
+                                        )
+                                        continue
+                            except Exception:
+                                # A transient failure must not kill the worker;
+                                # leave the row pending and retry later.
+                                async with factory() as db:
+                                    fresh_row = await db.get(WebhookOutbox, row.id)
+                                    if fresh_row is not None:
+                                        fresh_row.state = "pending"
+                                        await db.commit()
+                                continue
                         ok, status, error = await deliver_once(row)
                         async with factory() as db:
                             fresh = await db.get(WebhookOutbox, row.id)
