@@ -236,4 +236,12 @@ uv run pytest
 
 ## Status
 
-Phases 1 and 2 implemented. Unsafe credential reveal and the RBAC phases remain a roadmap.
+Phases 1 and 2 implemented. Phase 3 (RBAC foundation) is implemented for
+strict mode: `roles`/`user_roles` tables with `admin` and `user`, the
+`require_admin` dependency on `/api/admin/*`, `/admin/*`, user mutations and
+admin webhooks, a browser sign-in for the web UI, inactive-user rejection for
+Basic, Bearer and session auth, and last-administrator protection. Strict
+mode is now the default (`docs/authentication.md`). Project-scoped access is
+provided by Jira Cloud permission schemes rather than project roles
+(`docs/project-permissions.md`). `DISABLE_RBAC`, unsafe credential reveal and
+Phase 4 permission bundles remain a roadmap.

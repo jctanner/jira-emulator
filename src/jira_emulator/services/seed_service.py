@@ -16,15 +16,12 @@ from jira_emulator.models import (
     ProjectWorkflow,
     Resolution,
     Status,
-    User,
     Workflow,
     WorkflowTransition,
 )
-from jira_emulator.services.auth_service import hash_password, hash_token
+from jira_emulator.services.bootstrap_service import DEFAULT_API_TOKEN  # noqa: F401  (re-export)
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_API_TOKEN = "jira-emulator-default-token"
 
 PROJECTS = [
     {"key": "RHAIRFE", "name": "Red Hat AI RFE project", "description": "Request for Enhancement tracking"},
@@ -166,8 +163,11 @@ async def is_db_seeded(db: AsyncSession) -> bool:
     return result.scalar_one_or_none() is not None
 
 
-async def load_seed_data(db: AsyncSession, admin_password: str = "admin") -> None:
-    """Populate the database with initial reference data."""
+async def load_seed_data(db: AsyncSession) -> None:
+    """Populate the database with initial reference data.
+
+    The administrator is created separately by ``bootstrap_service``.
+    """
     if await is_db_seeded(db):
         existing_fields = {field_id for field_id in (await db.execute(select(CustomField.field_id))).scalars().all()}
         for cf_data in CUSTOM_FIELDS:
@@ -262,28 +262,6 @@ async def load_seed_data(db: AsyncSession, admin_password: str = "admin") -> Non
     for proj in project_map.values():
         db.add(IssueSequence(project_id=proj.id, next_number=1))
     await db.flush()
-
-    # Default admin user with hashed password
-    admin = User(
-        username="admin",
-        display_name="Admin User",
-        email="admin@example.com",
-        password_hash=hash_password(admin_password),
-    )
-    db.add(admin)
-    await db.flush()
-
-    # Default API token
-    from jira_emulator.models.api_token import ApiToken
-
-    db.add(
-        ApiToken(
-            user_id=admin.id,
-            name="Default Token",
-            token_hash=hash_token(DEFAULT_API_TOKEN),
-            token_prefix=DEFAULT_API_TOKEN[:8],
-        )
-    )
 
     await db.commit()
     logger.info("Seed data loaded successfully")

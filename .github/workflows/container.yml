@@ -74,8 +74,15 @@ jobs:
             extra=(-v "$PWD/smoke.Caddyfile:/etc/caddy/Caddyfile:ro")
           fi
           docker run -d --name release-smoke -p "127.0.0.1:8080:$CONTAINER_PORT" "${extra[@]}" release-smoke:local
+          base=http://127.0.0.1:8080
+          code() { curl --max-time 2 -s -o /dev/null -w '%{http_code}' "$@" || true; }
           for _ in $(seq 1 30); do
-            if curl --max-time 2 -fsS http://127.0.0.1:8080/rest/api/2/priority > /dev/null; then
+            # serverInfo is anonymous, as in Jira Cloud: the readiness probe.
+            if [[ "$(code "$base/rest/api/2/serverInfo")" == 200 ]]; then
+              # The default is strict auth: other routes need valid credentials.
+              test "$(code "$base/rest/api/2/priority")" = 401
+              test "$(code -u admin:wrong "$base/rest/api/2/priority")" = 401
+              test "$(code -u admin:admin "$base/rest/api/2/priority")" = 200
               exit 0
             fi
             sleep 2

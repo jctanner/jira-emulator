@@ -21,7 +21,7 @@ def _parse_basic_auth(header_value: str) -> tuple[str, str] | None:
         scheme, _, encoded = header_value.partition(" ")
         if scheme.lower() != "basic":
             return None
-        decoded = base64.b64decode(encoded).decode("utf-8")
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
         username, _, password = decoded.partition(":")
         if not username:
             return None
@@ -67,44 +67,123 @@ async def get_current_user(
         if user is None:
             user = await get_or_create_user(db, "Admin User", settings.DEFAULT_USER)
         request.state.user = user
-        return user
+    elif settings.AUTH_MODE == "strict":
+        user = await _strict_auth(request, db, auth_header, settings)
+    else:
+        user = await _permissive_auth(request, db, auth_header, settings)
 
-    if settings.AUTH_MODE == "strict":
-        return await _strict_auth(request, db, auth_header, settings)
+    # Project permission enforcement (strict mode only; see permission_service).
+    from jira_emulator.services.permission_service import install_context
 
-    # permissive mode (default)
-    return await _permissive_auth(request, db, auth_header, settings)
+    await install_context(db, user)
+    return user
+
+
+def _unauthorized(message: str) -> HTTPException:
+    return HTTPException(status_code=401, detail={"errorMessages": [message], "errors": {}})
+
+
+async def _session_user(request: Request, db: AsyncSession) -> User | None:
+    from jira_emulator.auth.sessions import SESSION_COOKIE, get_session
+    from jira_emulator.services.auth_service import session_epoch
+
+    session = get_session(request.cookies.get(SESSION_COOKIE))
+    if session is None:
+        return None
+    user = await db.get(User, session.user_id)
+    if user is None or not user.active:
+        return None
+    # A password rotation (possibly from the admin CLI, another process)
+    # bumps the epoch; sessions minted before it are no longer valid.
+    if await session_epoch(db, user.id) != session.epoch:
+        return None
+    return user
 
 
 async def _strict_auth(request: Request, db: AsyncSession, auth_header: str, settings) -> User:
-    """Strict mode: validate credentials or return 401."""
-    basic = _parse_basic_auth(auth_header)
-    if basic:
-        username_or_email, password = basic
-        user = await auth_service.authenticate_basic(db, username_or_email, password)
-        if user is None:
-            raise HTTPException(
-                status_code=401,
-                detail={"errorMessages": ["Authentication failed"], "errors": {}},
-            )
+    """Strict mode: validate credentials or return 401.
+
+    Basic accepts ``username|email:password`` or Jira Cloud's
+    ``email:api_token`` (the token must belong to that user). Bearer accepts
+    a PAT. Without an Authorization header, a signed-in browser session
+    (``JSESSIONID`` cookie) is accepted, as in Jira.
+    """
+    if auth_header:
+        basic = _parse_basic_auth(auth_header)
+        if basic:
+            username_or_email, secret = basic
+            user = await auth_service.authenticate_basic(db, username_or_email, secret)
+            if user is None:
+                raise _unauthorized("Authentication failed")
+            request.state.user = user
+            return user
+
+        bearer_token = _parse_bearer_auth(auth_header)
+        if bearer_token:
+            user = await auth_service.validate_api_token(db, bearer_token)
+            if user is None:
+                raise _unauthorized("Invalid or expired token")
+            request.state.user = user
+            return user
+
+        raise _unauthorized("Authentication failed")
+
+    user = await _session_user(request, db)
+    if user is not None:
+        # A cookie is sent automatically by the browser, so cookie-only writes
+        # must come from the emulator's own origin (Jira's XSRF check).
+        from jira_emulator.web.auth import SAFE_METHODS, _same_origin
+
+        if request.method not in SAFE_METHODS and not _same_origin(request):
+            raise HTTPException(status_code=403, detail={"errorMessages": ["XSRF check failed"], "errors": {}})
         request.state.user = user
         return user
 
-    bearer_token = _parse_bearer_auth(auth_header)
-    if bearer_token:
-        user = await auth_service.validate_api_token(db, bearer_token)
-        if user is None:
-            raise HTTPException(
-                status_code=401,
-                detail={"errorMessages": ["Invalid or expired token"], "errors": {}},
-            )
-        request.state.user = user
-        return user
+    raise _unauthorized("Authentication required")
 
-    raise HTTPException(
-        status_code=401,
-        detail={"errorMessages": ["Authentication required"], "errors": {}},
-    )
+
+async def get_optional_user(
+    request: Request,
+    db: AsyncSession = Depends(get_db, scope="function"),
+) -> User | None:
+    """Like get_current_user, but anonymous requests get ``None`` instead of 401.
+
+    Invalid credentials are still rejected in strict mode. Used for routes
+    Jira Cloud serves anonymously, such as ``serverInfo``.
+    """
+    settings = get_settings()
+    if settings.AUTH_MODE == "strict" and not request.headers.get("Authorization"):
+        user = await _session_user(request, db)
+        if user is not None:
+            request.state.user = user
+            from jira_emulator.services.permission_service import install_context
+
+            await install_context(db, user)
+        else:
+            from jira_emulator.services.permission_service import clear_context
+
+            # Never inherit a context on an anonymous request.
+            clear_context()
+        return user
+    return await get_current_user(request, db)
+
+
+async def require_admin(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
+) -> User:
+    """Administrative routes: in strict mode the user must hold the global admin role.
+
+    permissive and none keep their legacy behaviour (no role check), because
+    their identities are not verified.
+    """
+    if get_settings().AUTH_MODE == "strict" and not await auth_service.is_admin(db, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail={"errorMessages": ["You must be a Jira administrator to perform this operation."], "errors": {}},
+        )
+    return current_user
 
 
 async def _permissive_auth(request: Request, db: AsyncSession, auth_header: str, settings) -> User:

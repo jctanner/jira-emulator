@@ -57,6 +57,23 @@
 </div>
 
 <div class="card">
+    <h2>Global Role</h2>
+    <p>
+        {% if is_admin %}
+        <span class="lozenge lozenge-done">Administrator</span>
+        Can use the administration pages and API, manage users and permission schemes.
+        {% else %}
+        <span class="lozenge lozenge-default">User</span>
+        Ordinary access only.
+        {% endif %}
+    </p>
+    <form method="post" action="/admin/users/{{ user.username | urlencode }}/role">
+        <input type="hidden" name="admin" value="{{ 'false' if is_admin else 'true' }}">
+        <button type="submit" class="btn">{{ 'Remove administrator' if is_admin else 'Make administrator' }}</button>
+    </form>
+</div>
+
+<div class="card">
     <h2>Reset Password</h2>
     <p style="color: var(--ds-text-subtle);">The existing password cannot be viewed. Setting a new password replaces its stored hash.</p>
     <form method="post" action="/admin/users/{{ user.username | urlencode }}/password" style="display: flex; gap: var(--ds-space-100); align-items: end; max-width: 560px;">

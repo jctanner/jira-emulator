@@ -121,6 +121,7 @@ async def init_db(engine=None):
         for table, column, ddl in (
             ("webhooks", "verify_ssl", "BOOLEAN NOT NULL DEFAULT 1"),
             ("webhook_outbox", "verify_ssl", "BOOLEAN NOT NULL DEFAULT 1"),
+            ("webhook_outbox", "project_id", "INTEGER"),
             ("issue_links", "sequence", "INTEGER"),
         ):
             exists = await conn.execute(

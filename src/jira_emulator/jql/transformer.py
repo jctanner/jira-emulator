@@ -52,6 +52,7 @@ class JQLTransformer:
         self,
         tree: lark.Tree,
         current_username: str | None = None,
+        visible_project_ids: frozenset[int] | None = None,
     ) -> tuple[list, list]:
         """Return ``(where_clauses, order_by_clauses)`` for use with
         ``select(Issue).where(...).order_by(...)``.
@@ -62,8 +63,13 @@ class JQLTransformer:
             The AST produced by ``parse_jql()``.
         current_username:
             Username of the authenticated user (for ``currentUser()``).
+        visible_project_ids:
+            With project permissions enforced, the projects the user may
+            browse. Subqueries that resolve *other* issues by key (``parent``)
+            must not see hidden issues, or the result would reveal them.
         """
         self._current_username = current_username
+        self._visible_project_ids = visible_project_ids
 
         where_clauses: list = []
         order_by_clauses: list = []
@@ -714,7 +720,11 @@ class JQLTransformer:
 
     def _build_parent_clause(self, op: str, value):
         """``parent = PROJ-123``  ->  look up the parent issue by key."""
-        parent_subq = select(Issue.id).where(Issue.key == str(value)).scalar_subquery()
+        parent_query = select(Issue.id).where(Issue.key == str(value))
+        visible = getattr(self, "_visible_project_ids", None)
+        if visible is not None:
+            parent_query = parent_query.where(Issue.project_id.in_(sorted(visible)))
+        parent_subq = parent_query.scalar_subquery()
         if op == "op_eq":
             return Issue.parent_id == parent_subq
         if op == "op_ne":

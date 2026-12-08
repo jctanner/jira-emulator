@@ -44,7 +44,9 @@ src/jira_emulator/
   __main__.py         # CLI entry point (serve, import)
   adf.py              # Atlassian Document Format serialization
   exceptions.py       # Custom exception hierarchy
-  auth/middleware.py   # Auth middleware, get_current_user dependency
+  auth/middleware.py   # get_current_user / get_optional_user / require_admin dependencies
+  auth/sessions.py     # In-memory JSESSIONID sessions (REST session login + web sign-in)
+  admin_cli.py         # `python -m jira_emulator admin ...` enrolment/rotation commands
   jql/                # JQL search engine (Lark grammar, parser, transformer, functions)
   models/             # SQLAlchemy ORM models (~21 tables)
   routers/            # FastAPI route handlers (issues, search, projects, auth, etc.)
@@ -70,6 +72,7 @@ references/           # Jira API specs, JQL spec, auth spec, workflow research
 - **pytest + pytest-asyncio** with `httpx.AsyncClient`
 - Each test gets a fresh in-memory SQLite database (via `conftest.py` fixtures)
 - Auth header in tests: Base64-encoded `admin:admin`
+- The `client` fixture runs the explicit legacy `AUTH_MODE=permissive`; `strict_client` (and `app_client(**env)`) run the strict default. Auth and permission behaviour must be tested in strict mode.
 - Run a single test: `pytest tests/test_issues.py::test_create_issue -x -v`
 - **All three API surfaces must be tested**: REST API v2 (`/rest/api/2/...`), REST API v3 (`/rest/api/3/...`), and MCP tools. When adding or modifying functionality, ensure test coverage exists for each surface.
 
@@ -77,7 +80,9 @@ references/           # Jira API specs, JQL spec, auth spec, workflow research
 
 | Variable | Default | Description |
 |---|---|---|
-| `AUTH_MODE` | `permissive` | `permissive` / `strict` / `none` |
+| `AUTH_MODE` | `strict` | `strict` validates credentials; `permissive` / `none` are legacy fixture opt-outs (see `docs/authentication.md`) |
+| `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` | `admin` / legacy default token | Bootstrap administrator; applied only on first creation, never on restart |
+| `JIRA_ENFORCE_PROJECT_PERMISSIONS` | `false` | Jira Cloud project permission schemes; startup fails unless `AUTH_MODE=strict` and the admin uses neither well-known default credential |
 | `DATABASE_URL` | `sqlite+aiosqlite:///data/jira.db` | Database connection |
 | `PORT` | `8080` | Server port |
 | `SEED_DATA` | `true` | Auto-load sample projects/workflows |
@@ -114,6 +119,7 @@ Every non-GET request under `/rest/` is recorded in memory (method, path as sent
   - Enhanced `GET /search/jql`, `POST /search/jql`: Jira Cloud's contract on **both v2 and v3**. It uses cursor pagination with no `total`/`startAt`/`maxResults`, `fields` defaults to `id`, unbounded JQL (empty or `ORDER BY` only) is rejected with 400, and `expand` is a string.
   - `POST /search/approximate-count`: `{"count": n}` for bounded JQL.
 - **JQL empty values**: `!=` and `NOT IN` never match an issue whose field is empty, as in Jira; write `OR field is EMPTY` to include those issues.
+- **Auth and permissions**: `docs/authentication.md` (strict default, bootstrap, admin role, browser sign-in, operator CLI) and `docs/project-permissions.md` (opt-in permission schemes). Reads that can reveal issues must go through `issue_service.get_issue`, `project_service`, or the search services, which apply `permission_service`; every mutation must call `permission_service.require` with its permission.
 - **Jira Cloud fidelity**: `docs/plans/jira-cloud-behaviour-audit-2026-11.md` tracks Jira Cloud changes and which ones the emulator mirrors.
 - **Seed projects**: RHOAIENG, RHAIRFE, RHAISTRAT, TEST with standard workflows
 

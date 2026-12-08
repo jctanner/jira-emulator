@@ -42,6 +42,9 @@ class WebhookOutbox(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     webhook_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("webhooks.id", ondelete="SET NULL"))
     owner_user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    # The event's project, persisted so delivery-time re-authorization does
+    # not depend on the (possibly rewritten or empty) payload body.
+    project_id: Mapped[int | None] = mapped_column(Integer)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     event: Mapped[str] = mapped_column(String(120), nullable=False)
     payload: Mapped[str] = mapped_column(Text, nullable=False, default="")

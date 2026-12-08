@@ -1,6 +1,7 @@
 """FastAPI application factory."""
 
 import asyncio
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -36,6 +37,12 @@ async def lifespan(app: FastAPI):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if settings.JIRA_ENFORCE_PROJECT_PERMISSIONS and settings.AUTH_MODE != "strict":
+        raise RuntimeError(
+            "JIRA_ENFORCE_PROJECT_PERMISSIONS=true requires AUTH_MODE=strict; project permissions "
+            f"are never enforced on unverified identities (AUTH_MODE={settings.AUTH_MODE})"
+        )
+
     # Import models so Base.metadata knows all tables
     import jira_emulator.models  # noqa: F401
 
@@ -50,15 +57,19 @@ async def lifespan(app: FastAPI):
         factory = get_session_factory()
         async with factory() as db:
             try:
-                await load_seed_data(db, settings.ADMIN_PASSWORD)
+                await load_seed_data(db)
             except Exception:
                 logger.exception("Failed to load seed data")
 
-    from jira_emulator.services.seed_service import DEFAULT_API_TOKEN
+    from jira_emulator.services.bootstrap_service import ensure_bootstrap_admin
+
+    async with get_session_factory()() as db:
+        await ensure_bootstrap_admin(db, settings)
 
     logger.info("Auth mode: %s", settings.AUTH_MODE)
-    logger.info("Default credentials: %s / %s", settings.DEFAULT_USER, settings.ADMIN_PASSWORD)
-    logger.info("Default API token: %s", DEFAULT_API_TOKEN)
+    if settings.AUTH_MODE != "strict":
+        logger.warning("AUTH_MODE=%s accepts unverified identities; use it only for local fixtures", settings.AUTH_MODE)
+    logger.info("Project permission enforcement: %s", settings.JIRA_ENFORCE_PROJECT_PERMISSIONS)
     logger.info("Web UI: %s", settings.BASE_URL)
 
     # Import on startup
@@ -116,6 +127,43 @@ async def lifespan(app: FastAPI):
                         await db.commit()
                         rows = await claim_due(db)
                     for row in rows:
+                        # Re-authorize dynamic deliveries at send time: a
+                        # grant removed after the event was queued (or an
+                        # enforcement-enabled restart) must stop the delivery.
+                        # The event's project is persisted on the row, so the
+                        # check does not depend on the payload body.
+                        if row.owner_user_id is not None:
+                            from jira_emulator.services.webhook_service import recipient_may_receive
+
+                            try:
+                                async with factory() as db:
+                                    try:
+                                        payload = json.loads(row.payload) if row.payload else {}
+                                    except ValueError:
+                                        payload = {}
+                                    fresh_row = await db.get(WebhookOutbox, row.id)
+                                    if fresh_row is None:
+                                        continue
+                                    if not await recipient_may_receive(db, row.owner_user_id, payload, row.project_id):
+                                        fresh_row.state = "dropped"
+                                        fresh_row.last_error = "recipient no longer authorized"
+                                        await db.commit()
+                                        logging.getLogger(__name__).info(
+                                            "Dropped queued webhook %s (%s): the recipient is no longer "
+                                            "authorized to see it",
+                                            row.id,
+                                            row.event,
+                                        )
+                                        continue
+                            except Exception:
+                                # A transient failure must not kill the worker;
+                                # leave the row pending and retry later.
+                                async with factory() as db:
+                                    fresh_row = await db.get(WebhookOutbox, row.id)
+                                    if fresh_row is not None:
+                                        fresh_row.state = "pending"
+                                        await db.commit()
+                                continue
                         ok, status, error = await deliver_once(row)
                         async with factory() as db:
                             fresh = await db.get(WebhookOutbox, row.id)
@@ -160,11 +208,12 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # CORS
+    # CORS. In strict mode browsers must not send the session cookie on
+    # cross-origin requests; header credentials (Basic/Bearer) still work.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=get_settings().AUTH_MODE != "strict",
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -235,6 +284,7 @@ def create_app() -> FastAPI:
         issues,
         links,
         metadata,
+        permissions,
         projects,
         remote_links,
         search,
@@ -247,6 +297,7 @@ def create_app() -> FastAPI:
     app.include_router(attachments.router)
     app.include_router(issues.router)
     app.include_router(search.router)
+    app.include_router(permissions.router)
     app.include_router(projects.router)
     app.include_router(metadata.router)
     app.include_router(fields.router)
@@ -264,6 +315,34 @@ def create_app() -> FastAPI:
 
     app.include_router(web_router)
 
+    from jira_emulator.web.auth import WebForbidden, WebLoginRequired, login_redirect_url
+
+    @app.exception_handler(WebLoginRequired)
+    async def web_login_required_handler(request: Request, exc: WebLoginRequired):
+        from fastapi.responses import RedirectResponse
+
+        return RedirectResponse(url=login_redirect_url(exc.next_url), status_code=303)
+
+    @app.exception_handler(WebForbidden)
+    async def web_forbidden_handler(request: Request, exc: WebForbidden):
+        from html import escape
+
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(
+            f"<h1>Forbidden</h1><p>{escape(exc.message)}</p><p><a href='/'>Home</a></p>", status_code=403
+        )
+
+    from fastapi import HTTPException as FastAPIHTTPException
+    from fastapi.exception_handlers import http_exception_handler
+
+    @app.exception_handler(FastAPIHTTPException)
+    async def jira_http_exception_handler(request: Request, exc: FastAPIHTTPException):
+        # Jira's error body is the ErrorCollection itself, not FastAPI's {"detail": ...}.
+        if isinstance(exc.detail, dict) and "errorMessages" in exc.detail:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail, headers=exc.headers)
+        return await http_exception_handler(request, exc)
+
     # Global exception handler for Jira-format errors
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError):
@@ -278,6 +357,20 @@ def create_app() -> FastAPI:
             status_code=400,
             content={"errorMessages": [], "errors": {exc.field: exc.code}},
         )
+
+    from jira_emulator.services.permission_service import PermissionDenied
+
+    @app.exception_handler(PermissionDenied)
+    async def permission_denied_handler(request: Request, exc: PermissionDenied):
+        if not request.url.path.startswith(("/rest/", "/api/")):
+            from html import escape
+
+            from fastapi.responses import HTMLResponse
+
+            return HTMLResponse(
+                f"<h1>Forbidden</h1><p>{escape(exc.message)}</p><p><a href='/'>Home</a></p>", status_code=403
+            )
+        return JSONResponse(status_code=403, content={"errorMessages": [exc.message], "errors": {}})
 
     @app.exception_handler(LegacyApiRemovedError)
     async def legacy_api_removed_handler(request: Request, exc: LegacyApiRemovedError):

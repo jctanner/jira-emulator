@@ -6,6 +6,7 @@ import math
 import os
 import re
 from datetime import datetime
+from html import escape
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
@@ -18,6 +19,7 @@ from jira_emulator import __version__
 from jira_emulator.adf import adf_to_markdown, is_adf
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
+from jira_emulator.http_utils import disposition_filename
 from jira_emulator.models.api_token import ApiToken
 from jira_emulator.models.attachment import Attachment
 from jira_emulator.models.comment import Comment
@@ -29,7 +31,16 @@ from jira_emulator.models.project import Project
 from jira_emulator.models.status import Status
 from jira_emulator.models.user import User
 from jira_emulator.models.webhook import Webhook
-from jira_emulator.services import history_service, issue_service, search_service, user_service, webhook_service
+from jira_emulator.services import (
+    auth_service,
+    history_service,
+    issue_service,
+    permission_service,
+    project_service,
+    search_service,
+    user_service,
+    webhook_service,
+)
 from jira_emulator.services.project_admin_service import create_project, delete_project
 from jira_emulator.services.snapshot_service import (
     create_snapshot,
@@ -38,13 +49,13 @@ from jira_emulator.services.snapshot_service import (
     list_snapshots,
     restore_snapshot,
 )
-from jira_emulator.services.user_service import get_or_create_user
+from jira_emulator.web.auth import safe_next, web_access, web_actor
 
 logger = logging.getLogger(__name__)
 
 templates = Jinja2Templates(directory=os.path.join(os.path.dirname(__file__), "templates"))
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(web_access)])
 
 
 async def _admin_template_context(request: Request, db: AsyncSession, **extra):
@@ -145,18 +156,28 @@ async def _admin_template_context(request: Request, db: AsyncSession, **extra):
 async def home(request: Request, db: AsyncSession = Depends(get_db, scope="function")):
     """Dashboard showing project list and summary statistics."""
 
-    # Total counts
-    total_issues = (await db.execute(select(func.count(Issue.id)))).scalar_one()
-    total_projects = (await db.execute(select(func.count(Project.id)))).scalar_one()
-    total_users = (await db.execute(select(func.count(User.id)))).scalar_one()
-
-    # Projects with per-project issue counts
+    # Only browsable projects and their issues are counted (all of them unless enforced).
+    visible = await permission_service.visible_project_ids(db)
+    issue_count_stmt = select(func.count(Issue.id))
+    project_count_stmt = select(func.count(Project.id))
     stmt = (
         select(Project.key, Project.name, func.count(Issue.id).label("issue_count"))
         .outerjoin(Issue, Issue.project_id == Project.id)
         .group_by(Project.id)
         .order_by(Project.key)
     )
+    if visible is not None:
+        ids = sorted(visible)
+        issue_count_stmt = issue_count_stmt.where(Issue.project_id.in_(ids))
+        project_count_stmt = project_count_stmt.where(Project.id.in_(ids))
+        stmt = stmt.where(Project.id.in_(ids))
+
+    # Total counts
+    total_issues = (await db.execute(issue_count_stmt)).scalar_one()
+    total_projects = (await db.execute(project_count_stmt)).scalar_one()
+    total_users = (await db.execute(select(func.count(User.id)))).scalar_one()
+
+    # Projects with per-project issue counts
     rows = (await db.execute(stmt)).all()
     projects = [{"key": r.key, "name": r.name, "issue_count": r.issue_count} for r in rows]
 
@@ -182,7 +203,7 @@ async def project_detail(request: Request, key: str, db: AsyncSession = Depends(
 
     result = await db.execute(select(Project).where(Project.key == key))
     project = result.scalar_one_or_none()
-    if project is None:
+    if project is None or not await permission_service.can_browse(db, project.id):
         return HTMLResponse("<h1>Project not found</h1>", status_code=404)
 
     # Issue counts by status
@@ -285,7 +306,7 @@ async def issue_list(
     total_pages = max(1, math.ceil(total / page_size))
 
     # Dropdown data (only needed when not using raw JQL)
-    all_projects = (await db.execute(select(Project).order_by(Project.key))).scalars().all()
+    all_projects = await project_service.list_projects(db)
     all_statuses = (await db.execute(select(Status).order_by(Status.name))).scalars().all()
 
     filters = {
@@ -341,7 +362,7 @@ async def issue_detail(request: Request, key: str, db: AsyncSession = Depends(ge
             c["body"] = adf_to_markdown(body)
 
     # Load metadata for the edit modal
-    all_projects = (await db.execute(select(Project).order_by(Project.key))).scalars().all()
+    all_projects = await project_service.list_projects(db)
     all_types = (await db.execute(select(IssueType).order_by(IssueType.name))).scalars().all()
     all_priorities = (await db.execute(select(Priority).order_by(Priority.id))).scalars().all()
     all_statuses = (await db.execute(select(Status).order_by(Status.name))).scalars().all()
@@ -470,6 +491,7 @@ async def admin_user_detail(request: Request, username: str, db: AsyncSession = 
             "message": request.query_params.get("message"),
             "error": request.query_params.get("error"),
             "is_default_user": user.username == get_settings().DEFAULT_USER,
+            "is_admin": await auth_service.is_admin(db, user),
         },
     )
 
@@ -510,6 +532,8 @@ async def admin_user_update_status(
         return _user_detail_redirect(username, error="User not found.")
     if not active and user.username == get_settings().DEFAULT_USER:
         return _user_detail_redirect(username, error="The configured default user cannot be deactivated.")
+    if not active and user.active and await _is_last_admin(db, user):
+        return _user_detail_redirect(username, error="The last active administrator cannot be deactivated.")
     await user_service.set_user_active(db, user, active)
     state = "activated" if active else "deactivated; active tokens were revoked"
     return _user_detail_redirect(username, message=f"User {state}.")
@@ -529,7 +553,42 @@ async def admin_user_reset_password(
         await user_service.reset_password(db, user, password)
     except ValueError as exc:
         return _user_detail_redirect(username, error=str(exc))
-    return _user_detail_redirect(username, message="Password reset.")
+    from jira_emulator.auth.sessions import delete_user_sessions
+
+    delete_user_sessions(user.id)
+    return _user_detail_redirect(username, message="Password reset; the user's sessions were signed out.")
+
+
+async def _is_last_admin(db: AsyncSession, user: User) -> bool:
+    from jira_emulator.services.bootstrap_service import count_admins
+
+    return await auth_service.is_admin(db, user) and await count_admins(db) <= 1
+
+
+@router.post("/admin/users/{username}/role")
+async def admin_user_set_role(
+    username: str,
+    db: AsyncSession = Depends(get_db, scope="function"),
+    admin: bool = Form(...),
+):
+    """Grant or remove the global administrator role."""
+    from jira_emulator.models.role import ADMIN_ROLE
+    from jira_emulator.services.bootstrap_service import grant_role, revoke_role
+
+    user = await user_service.get_user_by_username(db, username)
+    if user is None:
+        return _user_detail_redirect(username, error="User not found.")
+    if admin:
+        if not user.active:
+            return _user_detail_redirect(username, error="Activate the user before granting administrator.")
+        await grant_role(db, user, ADMIN_ROLE)
+        await db.commit()
+        return _user_detail_redirect(username, message="Administrator role granted.")
+    if await _is_last_admin(db, user):
+        return _user_detail_redirect(username, error="The last active administrator cannot be removed.")
+    await revoke_role(db, user, ADMIN_ROLE)
+    await db.commit()
+    return _user_detail_redirect(username, message="Administrator role removed.")
 
 
 @router.post("/admin/users/{username}/tokens/{token_id}/revoke")
@@ -563,10 +622,13 @@ async def admin_restore(name: str, request: Request):
     try:
         restore_snapshot(name)
     except ValueError as exc:
-        return HTMLResponse(f"<h1>Error</h1><p>{exc}</p>", status_code=404)
+        return HTMLResponse(f"<h1>Error</h1><p>{escape(str(exc))}</p>", status_code=404)
     from jira_emulator.database import get_engine
 
     await get_engine().dispose()
+    from jira_emulator.services.bootstrap_service import reinitialize_identity
+
+    await reinitialize_identity(get_settings())
     return RedirectResponse(url="/admin/import", status_code=303)
 
 
@@ -600,6 +662,9 @@ async def admin_reset(request: Request):
     factory = get_session_factory()
     async with factory() as session:
         await load_seed_data(session)
+    from jira_emulator.services.bootstrap_service import reinitialize_identity
+
+    await reinitialize_identity(get_settings())
 
     return RedirectResponse(url="/", status_code=303)
 
@@ -805,7 +870,11 @@ async def admin_import_upload(
 @router.get("/api/web/create-metadata")
 async def create_metadata(db: AsyncSession = Depends(get_db, scope="function")):
     """Return projects, issue types, priorities, and users for the create form."""
-    projects = (await db.execute(select(Project).order_by(Project.key))).scalars().all()
+    projects = [
+        p
+        for p in await project_service.list_projects(db)
+        if await permission_service.can(db, p.id, permission_service.CREATE_ISSUES)
+    ]
     issue_types = (await db.execute(select(IssueType).order_by(IssueType.name))).scalars().all()
     priorities = (await db.execute(select(Priority).order_by(Priority.id))).scalars().all()
     users = (await db.execute(select(User).where(User.active.is_(True)).order_by(User.display_name))).scalars().all()
@@ -851,7 +920,7 @@ async def create_issue_web(
         fields["labels"] = [lbl.strip() for lbl in labels.split(",") if lbl.strip()]
 
     # Use the admin user as the reporter/current_user
-    admin = await get_or_create_user(db, "admin", "admin")
+    admin = await web_actor(request, db)
 
     try:
         issue = await issue_service.create_issue(db, fields, admin)
@@ -860,7 +929,7 @@ async def create_issue_web(
     except ValueError as exc:
         logger.warning("Create issue failed: %s", exc)
         return HTMLResponse(
-            f"<h1>Error creating issue</h1><p>{exc}</p><p><a href='/issues'>Back to issues</a></p>",
+            f"<h1>Error creating issue</h1><p>{escape(str(exc))}</p><p><a href='/issues'>Back to issues</a></p>",
             status_code=400,
         )
 
@@ -897,7 +966,7 @@ async def edit_issue_web(
 
     try:
         # Use the admin user as the author for web edits
-        admin = await get_or_create_user(db, "admin", "admin")
+        admin = await web_actor(request, db)
 
         await issue_service.update_issue(db, key, fields=fields, author_id=admin.id)
 
@@ -905,6 +974,7 @@ async def edit_issue_web(
         if status:
             issue = await issue_service.get_issue(db, key)
             if issue and issue.status and issue.status.name != status:
+                await permission_service.require(db, issue.project_id, permission_service.TRANSITION_ISSUES)
                 old_status_name = issue.status.name
                 old_status_id = str(issue.status_id)
                 result = await db.execute(select(Status).where(Status.name == status))
@@ -928,7 +998,8 @@ async def edit_issue_web(
     except ValueError as exc:
         logger.warning("Edit issue failed: %s", exc)
         return HTMLResponse(
-            f"<h1>Error updating issue</h1><p>{exc}</p><p><a href='/issue/{key}'>Back to issue</a></p>",
+            f"<h1>Error updating issue</h1><p>{escape(str(exc))}</p>"
+            f"<p><a href='/issue/{escape(key)}'>Back to issue</a></p>",
             status_code=400,
         )
 
@@ -950,7 +1021,7 @@ async def delete_issue_web(
     deleted = await issue_service.delete_issue(db, key)
     if not deleted:
         return HTMLResponse(
-            f"<h1>Issue not found</h1><p>{key} does not exist.</p><p><a href='/'>Home</a></p>",
+            f"<h1>Issue not found</h1><p>{escape(key)} does not exist.</p><p><a href='/'>Home</a></p>",
             status_code=404,
         )
     await db.commit()
@@ -962,48 +1033,10 @@ async def delete_issue_web(
 # ---------------------------------------------------------------------------
 # POST /issue/{key}/rollback/{history_id} — Rollback to a history point
 # ---------------------------------------------------------------------------
-@router.post("/issue/{key}/rollback/{history_id}")
-async def rollback_issue_web(
-    key: str,
-    history_id: int,
-    db: AsyncSession = Depends(get_db, scope="function"),
-):
-    """Rollback an issue to a previous history point by reversing newer changes."""
-    from jira_emulator.services.user_service import get_or_create_user, slugify_username
-
-    issue = await issue_service.get_issue(db, key)
-    if not issue:
-        return HTMLResponse(
-            f"<h1>Issue not found</h1><p>{key} does not exist.</p><p><a href='/'>Home</a></p>",
-            status_code=404,
-        )
-
-    # Find the target history entry
-    target_stmt = select(IssueHistory).where(IssueHistory.id == history_id)
-    target_entry = (await db.execute(target_stmt)).scalar_one_or_none()
-    if not target_entry:
-        return HTMLResponse(
-            f"<h1>History entry not found</h1><p><a href='/issue/{key}'>Back to issue</a></p>",
-            status_code=404,
-        )
-
-    # Get all history entries for this issue that are newer than the target
-    newer_stmt = (
-        select(IssueHistory)
-        .where(
-            IssueHistory.issue_id == issue.id,
-            IssueHistory.id > history_id,
-        )
-        .order_by(IssueHistory.id.desc())
-    )
-    newer_entries = (await db.execute(newer_stmt)).scalars().all()
-
-    if not newer_entries:
-        return RedirectResponse(url=f"/issue/{key}", status_code=303)
+async def _apply_rollback_entries(db: AsyncSession, issue: Issue, newer_entries: list) -> None:
+    """Undo each history entry newest-first (used by the rollback route)."""
 
     rolled_back_fields = set()
-
-    # Walk entries in reverse chronological order and undo each change
     for entry in newer_entries:
         field = entry.field
         if field in rolled_back_fields:
@@ -1031,17 +1064,79 @@ async def rollback_issue_web(
         elif field == "assignee":
             if entry.from_value:
                 username = entry.from_id or slugify_username(entry.from_value)
-                user = await get_or_create_user(db, display_name=entry.from_value, username=username)
+                user = await user_service.resolve_user_reference(db, entry.from_value, username)
                 issue.assignee_id = user.id
             else:
                 issue.assignee_id = None
         elif field == "reporter":
             if entry.from_value:
                 username = entry.from_id or slugify_username(entry.from_value)
-                user = await get_or_create_user(db, display_name=entry.from_value, username=username)
+                user = await user_service.resolve_user_reference(db, entry.from_value, username)
                 issue.reporter_id = user.id
             else:
                 issue.reporter_id = None
+
+
+@router.post("/issue/{key}/rollback/{history_id}")
+async def rollback_issue_web(
+    key: str,
+    history_id: int,
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Rollback an issue to a previous history point by reversing newer changes."""
+
+    issue = await issue_service.get_issue(db, key)
+    if not issue:
+        return HTMLResponse(
+            f"<h1>Issue not found</h1><p>{escape(key)} does not exist.</p><p><a href='/'>Home</a></p>",
+            status_code=404,
+        )
+    await permission_service.require(db, issue.project_id, permission_service.EDIT_ISSUES)
+
+    # Find the target history entry — it must belong to this issue, so a
+    # foreign (e.g. hidden-issue) history id is indistinguishable from a
+    # missing one.
+    target_stmt = select(IssueHistory).where(IssueHistory.id == history_id, IssueHistory.issue_id == issue.id)
+    target_entry = (await db.execute(target_stmt)).scalar_one_or_none()
+    if not target_entry:
+        return HTMLResponse(
+            f"<h1>History entry not found</h1><p><a href='/issue/{escape(key)}'>Back to issue</a></p>",
+            status_code=404,
+        )
+
+    # Get all history entries for this issue that are newer than the target
+    newer_stmt = (
+        select(IssueHistory)
+        .where(
+            IssueHistory.issue_id == issue.id,
+            IssueHistory.id > history_id,
+        )
+        .order_by(IssueHistory.id.desc())
+    )
+    newer_entries = (await db.execute(newer_stmt)).scalars().all()
+
+    if not newer_entries:
+        return RedirectResponse(url=f"/issue/{key}", status_code=303)
+
+    # Reverting a field needs the permission that changing it needs.
+    touched = {entry.field for entry in newer_entries}
+    for field, needed in (
+        ("status", permission_service.TRANSITION_ISSUES),
+        ("assignee", permission_service.ASSIGN_ISSUES),
+        ("reporter", "MODIFY_REPORTER"),
+    ):
+        if field in touched:
+            await permission_service.require(db, issue.project_id, needed)
+
+    try:
+        await _apply_rollback_entries(db, issue, newer_entries)
+    except ValueError as exc:
+        await db.rollback()
+        return HTMLResponse(
+            f"<h1>Cannot roll back</h1><p>{escape(str(exc))}</p>"
+            f"<p><a href='/issue/{escape(key)}'>Back to issue</a></p>",
+            status_code=400,
+        )
 
     # Record a rollback history entry
     await history_service.record_change(
@@ -1079,12 +1174,18 @@ async def add_comment_web(
     issue = await issue_service.get_issue(db, key)
     if issue is None:
         return HTMLResponse("<h1>Issue not found</h1>", status_code=404)
+    await permission_service.require(db, issue.project_id, permission_service.ADD_COMMENTS)
 
-    admin = await get_or_create_user(db, "admin", "admin")
+    admin = await web_actor(request, db)
 
     parent_id = None
     if parentId:
         parent_id = int(parentId)
+        parent = (
+            await db.execute(select(Comment.id).where(Comment.id == parent_id, Comment.issue_id == issue.id))
+        ).scalar_one_or_none()
+        if parent is None:
+            return HTMLResponse("<h1>Parent comment not found on this issue</h1>", status_code=400)
 
     now = datetime.utcnow()
     comment = Comment(
@@ -1129,8 +1230,9 @@ async def upload_attachment_web(
     issue = await issue_service.get_issue(db, key)
     if issue is None:
         return HTMLResponse("<h1>Issue not found</h1>", status_code=404)
+    await permission_service.require(db, issue.project_id, permission_service.CREATE_ATTACHMENTS)
 
-    admin = await get_or_create_user(db, "admin", "admin")
+    admin = await web_actor(request, db)
 
     settings = get_settings()
     attachment_dir = settings.ATTACHMENT_DIR
@@ -1142,7 +1244,8 @@ async def upload_attachment_web(
     now = datetime.utcnow()
     for upload in files:
         content = await upload.read()
-        filename = upload.filename or "unnamed"
+        # Never let a client filename escape the attachment directory.
+        filename = os.path.basename(upload.filename or "unnamed") or "unnamed"
         mime = upload.content_type or mt.guess_type(filename)[0] or "application/octet-stream"
         size = len(content)
 
@@ -1207,7 +1310,12 @@ async def delete_attachment_web(
     if att is None:
         return HTMLResponse("<h1>Attachment not found</h1>", status_code=404)
 
-    admin = await get_or_create_user(db, "admin", "admin")
+    admin = await web_actor(request, db)
+    if not await permission_service.can(db, issue.project_id, permission_service.DELETE_ALL_ATTACHMENTS) and not (
+        att.author_id == admin.id
+        and await permission_service.can(db, issue.project_id, permission_service.DELETE_OWN_ATTACHMENTS)
+    ):
+        raise permission_service.PermissionDenied("You do not have permission to delete this attachment.")
 
     await history_service.record_change(
         db,
@@ -1245,7 +1353,7 @@ async def view_attachment_web(
 
     result = await db.execute(select(Attachment).where(Attachment.id == attachment_id))
     att = result.scalar_one_or_none()
-    if att is None:
+    if att is None or await issue_service.get_issue(db, str(att.issue_id)) is None:
         return HTMLResponse("<h1>Attachment not found</h1>", status_code=404)
 
     settings = get_settings()
@@ -1270,5 +1378,309 @@ async def view_attachment_web(
         path=disk_path,
         media_type=att.mime_type,
         filename=att.filename,
-        headers={"Content-Disposition": f'inline; filename="{att.filename}"'},
+        headers={
+            "Content-Disposition": f'inline; filename="{disposition_filename(att.filename)}"',
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+        },
     )
+
+
+# ---------------------------------------------------------------------------
+# Browser sign-in (AUTH_MODE=strict). See web/auth.py.
+# ---------------------------------------------------------------------------
+@router.get("/login", response_class=HTMLResponse)
+async def login_form(request: Request, next: str = "/"):
+    if get_settings().AUTH_MODE != "strict":
+        return RedirectResponse(url=safe_next(next), status_code=303)
+    return templates.TemplateResponse(
+        request, "login.html", {"version": __version__, "next": safe_next(next), "error": None, "username": ""}
+    )
+
+
+@router.post("/login")
+async def login_submit(
+    request: Request,
+    db: AsyncSession = Depends(get_db, scope="function"),
+    username: str = Form(""),
+    password: str = Form(""),
+    next: str = Form("/"),
+):
+    from jira_emulator.auth.sessions import SESSION_COOKIE, create_session, delete_session
+    from jira_emulator.services.auth_service import authenticate_password, session_epoch
+
+    settings = get_settings()
+    if settings.AUTH_MODE != "strict":
+        return RedirectResponse(url=safe_next(next), status_code=303)
+    # Sign out any session the browser already holds, so the new sign-in is
+    # the only live one (no session left behind from a previous user).
+    delete_session(request.cookies.get(SESSION_COOKIE))
+    user = await authenticate_password(db, username.strip(), password)
+    if user is None:
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "version": __version__,
+                "next": safe_next(next),
+                "error": "Sorry, your username and password are incorrect - please try again.",
+                "username": username,
+            },
+            status_code=401,
+        )
+    session_id = create_session(user.id, settings.SESSION_MAX_AGE_SECONDS, epoch=await session_epoch(db, user.id))
+    response = RedirectResponse(url=safe_next(next), status_code=303)
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_id,
+        max_age=settings.SESSION_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=settings.BASE_URL.startswith("https://") or request.url.scheme == "https",
+        path="/",
+    )
+    return response
+
+
+@router.post("/logout")
+async def logout(request: Request):
+    from jira_emulator.auth.sessions import SESSION_COOKIE, delete_session
+
+    delete_session(request.cookies.get(SESSION_COOKIE))
+    response = RedirectResponse(url="/login", status_code=303)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Project permission schemes (admin). REST equivalents: routers/permissions.py.
+# ---------------------------------------------------------------------------
+def _permissions_redirect(path: str = "/admin/permissions", *, message: str | None = None, error: str | None = None):
+    query = urlencode({key: value for key, value in {"message": message, "error": error}.items() if value})
+    return RedirectResponse(url=f"{path}?{query}" if query else path, status_code=303)
+
+
+async def _scheme_with_grants(db: AsyncSession, scheme_id: int):
+    from sqlalchemy.orm import selectinload
+
+    from jira_emulator.models.permission_scheme import PermissionScheme
+
+    return (
+        await db.execute(
+            select(PermissionScheme)
+            .options(selectinload(PermissionScheme.grants))
+            .where(PermissionScheme.id == scheme_id)
+        )
+    ).scalar_one_or_none()
+
+
+@router.get("/admin/permissions", response_class=HTMLResponse)
+async def admin_permissions(request: Request, db: AsyncSession = Depends(get_db, scope="function")):
+    from sqlalchemy.orm import selectinload
+
+    from jira_emulator.models.permission_scheme import PermissionScheme, ProjectPermissionScheme
+
+    default = await permission_service.default_scheme(db)
+    schemes = (
+        (
+            await db.execute(
+                select(PermissionScheme).options(selectinload(PermissionScheme.grants)).order_by(PermissionScheme.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assignments = dict(
+        (await db.execute(select(ProjectPermissionScheme.project_id, ProjectPermissionScheme.scheme_id))).all()
+    )
+    projects = (await db.execute(select(Project).order_by(Project.key))).scalars().all()
+    project_rows = [{"key": p.key, "name": p.name, "scheme_id": assignments.get(p.id, default.id)} for p in projects]
+    return templates.TemplateResponse(
+        request=request,
+        name="admin_permissions.html",
+        context={
+            "version": __version__,
+            "enforced": permission_service.enforcement_enabled(),
+            "projects": project_rows,
+            "schemes": [
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "description": s.description,
+                    "is_default": s.is_default,
+                    "grant_count": len(s.grants),
+                    "projects": [row["key"] for row in project_rows if row["scheme_id"] == s.id],
+                }
+                for s in schemes
+            ],
+            "message": request.query_params.get("message"),
+            "error": request.query_params.get("error"),
+        },
+    )
+
+
+@router.post("/admin/permissions")
+async def admin_permissions_create(
+    db: AsyncSession = Depends(get_db, scope="function"),
+    name: str = Form(""),
+    description: str = Form(""),
+):
+    try:
+        scheme = await permission_service.create_scheme(db, name, description)
+    except ValueError as exc:
+        return _permissions_redirect(error=str(exc))
+    return _permissions_redirect(f"/admin/permissions/{scheme.id}", message="Permission scheme created.")
+
+
+@router.post("/admin/permissions/assign")
+async def admin_permissions_assign(
+    db: AsyncSession = Depends(get_db, scope="function"),
+    project_key: str = Form(...),
+    scheme_id: int = Form(...),
+):
+    project = (await db.execute(select(Project).where(Project.key == project_key))).scalar_one_or_none()
+    scheme = await _scheme_with_grants(db, scheme_id)
+    if project is None or scheme is None:
+        return _permissions_redirect(error="Project or permission scheme not found.")
+    await permission_service.assign_scheme(db, project, scheme)
+    return _permissions_redirect(message=f"{project.key} now uses {scheme.name}.")
+
+
+@router.get("/admin/permissions/{scheme_id}", response_class=HTMLResponse)
+async def admin_permission_scheme(
+    request: Request, scheme_id: int, db: AsyncSession = Depends(get_db, scope="function")
+):
+    from jira_emulator.models.permission_scheme import ProjectPermissionScheme
+
+    scheme = await _scheme_with_grants(db, scheme_id)
+    if scheme is None:
+        return HTMLResponse("<h1>Permission scheme not found</h1>", status_code=404)
+    users = (await db.execute(select(User).order_by(func.lower(User.username)))).scalars().all()
+    users_by_id = {str(u.id): u for u in users}
+    if scheme.is_default:
+        assigned = set((await db.execute(select(ProjectPermissionScheme.project_id))).scalars().all())
+        projects = [
+            p.key for p in (await db.execute(select(Project).order_by(Project.key))).scalars() if p.id not in assigned
+        ]
+    else:
+        projects = list(
+            (
+                await db.execute(
+                    select(Project.key)
+                    .join(ProjectPermissionScheme, ProjectPermissionScheme.project_id == Project.id)
+                    .where(ProjectPermissionScheme.scheme_id == scheme.id)
+                    .order_by(Project.key)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    order = list(permission_service.PROJECT_PERMISSIONS)
+    grants = sorted(scheme.grants, key=lambda g: (order.index(g.permission) if g.permission in order else 999, g.id))
+    return templates.TemplateResponse(
+        request=request,
+        name="admin_permission_scheme.html",
+        context={
+            "version": __version__,
+            "scheme": scheme,
+            "projects": projects,
+            "grants": [
+                {
+                    "id": g.id,
+                    "permission": g.permission,
+                    "name": permission_service.PROJECT_PERMISSIONS.get(g.permission, (g.permission, ""))[0],
+                    "holder_type": g.holder_type,
+                    "holder_parameter": g.holder_parameter,
+                    "user": users_by_id.get(g.holder_parameter or "") if g.holder_type == "user" else None,
+                }
+                for g in grants
+            ],
+            "users": [
+                {
+                    "username": u.username,
+                    "display_name": u.display_name,
+                    "is_admin": await auth_service.is_admin(db, u),
+                }
+                for u in users
+                if u.active
+            ],
+            "permission_choices": [(key, name) for key, (name, _) in permission_service.PROJECT_PERMISSIONS.items()],
+            "message": request.query_params.get("message"),
+            "error": request.query_params.get("error"),
+        },
+    )
+
+
+@router.post("/admin/permissions/{scheme_id}/grants")
+async def admin_permission_grants_add(
+    scheme_id: int,
+    db: AsyncSession = Depends(get_db, scope="function"),
+    username: str = Form(...),
+    permission: list[str] = Form(default=[]),
+):
+    path = f"/admin/permissions/{scheme_id}"
+    scheme = await _scheme_with_grants(db, scheme_id)
+    if scheme is None:
+        return _permissions_redirect(error="Permission scheme not found.")
+    user = await user_service.get_user_by_username(db, username)
+    if user is None:
+        return _permissions_redirect(path, error=f"User '{username}' does not exist.")
+    if not permission:
+        return _permissions_redirect(path, error="Choose at least one permission.")
+    added = 0
+    for key in permission:
+        if any(
+            g.permission == key and g.holder_type == "user" and g.holder_parameter == str(user.id)
+            for g in scheme.grants
+        ):
+            continue
+        try:
+            await permission_service.add_grant(db, scheme, key, "user", str(user.id))
+        except ValueError as exc:
+            await db.rollback()
+            return _permissions_redirect(path, error=str(exc))
+        added += 1
+    return _permissions_redirect(path, message=f"Added {added} grant(s) for {user.username}.")
+
+
+@router.post("/admin/permissions/{scheme_id}/grants/{grant_id}/delete")
+async def admin_permission_grant_delete(
+    scheme_id: int, grant_id: int, db: AsyncSession = Depends(get_db, scope="function")
+):
+    from jira_emulator.models.permission_scheme import PermissionGrant
+
+    grant = await db.get(PermissionGrant, grant_id)
+    if grant is None or grant.scheme_id != scheme_id:
+        return _permissions_redirect(f"/admin/permissions/{scheme_id}", error="Grant not found.")
+    await db.delete(grant)
+    return _permissions_redirect(f"/admin/permissions/{scheme_id}", message="Grant removed.")
+
+
+@router.post("/admin/permissions/{scheme_id}/update")
+async def admin_permission_scheme_update(
+    scheme_id: int,
+    db: AsyncSession = Depends(get_db, scope="function"),
+    name: str = Form(""),
+    description: str = Form(""),
+):
+    path = f"/admin/permissions/{scheme_id}"
+    scheme = await _scheme_with_grants(db, scheme_id)
+    if scheme is None:
+        return _permissions_redirect(error="Permission scheme not found.")
+    try:
+        await permission_service.rename_scheme(db, scheme, name, description)
+    except ValueError as exc:
+        return _permissions_redirect(path, error=str(exc))
+    return _permissions_redirect(path, message="Scheme updated.")
+
+
+@router.post("/admin/permissions/{scheme_id}/delete")
+async def admin_permission_scheme_delete(scheme_id: int, db: AsyncSession = Depends(get_db, scope="function")):
+    scheme = await _scheme_with_grants(db, scheme_id)
+    if scheme is None:
+        return _permissions_redirect(error="Permission scheme not found.")
+    try:
+        await permission_service.delete_scheme(db, scheme)
+    except ValueError as exc:
+        return _permissions_redirect(f"/admin/permissions/{scheme_id}", error=str(exc))
+    return _permissions_redirect(message=f"Deleted {scheme.name}; its projects now use the default scheme.")

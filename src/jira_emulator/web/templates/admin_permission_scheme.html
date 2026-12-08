@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+
+{% block title %}{{ scheme.name }} - Jira Emulator{% endblock %}
+
+{% block content %}
+<p><a href="/admin/permissions">← Back to project permissions</a></p>
+<h1>{{ scheme.name }}{% if scheme.is_default %} <span class="lozenge lozenge-default">Default</span>{% endif %}</h1>
+
+{% if message %}<div class="result-banner result-banner-success">{{ message }}</div>{% endif %}
+{% if error %}<div class="result-banner result-banner-error">{{ error }}</div>{% endif %}
+
+<p>Used by: {{ projects | join(', ') if projects else 'no projects' }}{% if scheme.is_default %} (and every project without an assignment){% endif %}.</p>
+
+<div class="card">
+    <h2>Grants</h2>
+    {% if grants %}
+    <table>
+        <thead><tr><th>Permission</th><th>Holder</th><th></th></tr></thead>
+        <tbody>
+        {% for grant in grants %}
+        <tr>
+            <td><strong>{{ grant.name }}</strong><br><code>{{ grant.permission }}</code></td>
+            <td>{% if grant.user %}{{ grant.user.display_name }} ({{ grant.user.username }}){% if not grant.user.active %} <span class="lozenge lozenge-default">Inactive</span>{% endif %}{% else %}{{ grant.holder_type }}: {{ grant.holder_parameter }}{% endif %}</td>
+            <td>
+                <form method="post" action="/admin/permissions/{{ scheme.id }}/grants/{{ grant.id }}/delete" style="margin: 0;">
+                    <button type="submit" class="btn">Remove</button>
+                </form>
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>No grants: only administrators can use projects with this scheme.</p>
+    {% endif %}
+
+    <h3>Grant permissions to a user</h3>
+    <form method="post" action="/admin/permissions/{{ scheme.id }}/grants">
+        <div class="form-field">
+            <label for="grant-user">User</label>
+            <select id="grant-user" name="username" required>
+                {% for user in users %}
+                <option value="{{ user.username }}">{{ user.display_name }} ({{ user.username }}){% if user.is_admin %} — administrator{% endif %}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <fieldset class="form-field">
+            <legend>Permissions</legend>
+            <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px;">
+            {% for key, name in permission_choices %}
+                <label style="font-weight: normal;"><input type="checkbox" name="permission" value="{{ key }}" {% if key == 'BROWSE_PROJECTS' %}checked{% endif %}> {{ name }} <code style="font-size: 11px;">{{ key }}</code></label>
+            {% endfor %}
+            </div>
+        </fieldset>
+        <button type="submit" class="btn btn-primary">Add grants</button>
+    </form>
+    <p style="font-size: 13px;">Only user holders are supported by the emulator. Global permissions such as Administer Jira are managed as the administrator role on each user's page.</p>
+</div>
+
+<div class="card">
+    <h2>Scheme Details</h2>
+    <form method="post" action="/admin/permissions/{{ scheme.id }}/update" style="max-width: 560px;">
+        <div class="form-field">
+            <label for="scheme-name">Name</label>
+            <input id="scheme-name" type="text" name="name" value="{{ scheme.name }}" required style="width: 100%;">
+        </div>
+        <div class="form-field">
+            <label for="scheme-description">Description</label>
+            <input id="scheme-description" type="text" name="description" value="{{ scheme.description or '' }}" style="width: 100%;">
+        </div>
+        <button type="submit" class="btn">Save</button>
+    </form>
+    {% if not scheme.is_default %}
+    <form method="post" action="/admin/permissions/{{ scheme.id }}/delete" style="margin-top: var(--ds-space-200);"
+          onsubmit="return confirm('Delete {{ scheme.name }}? Its projects will use the default scheme.');">
+        <button type="submit" class="btn" style="background: #AE2E24; color: #fff;">Delete scheme</button>
+    </form>
+    {% endif %}
+</div>
+{% endblock %}

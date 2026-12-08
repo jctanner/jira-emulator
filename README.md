@@ -9,7 +9,8 @@ Built for use with tools like [jira-python](https://github.com/pycontribs/jira) 
 - **REST API v2 + v3** — Issues, projects, search, comments, transitions, watchers, issue links, attachments, users, fields, and metadata endpoints. v3 requests are supported with proper ADF formatting and cursor-based pagination.
 - **JQL Search** — Lark-based parser supporting `AND`/`OR`, `IN`, `NOT IN`, `IS EMPTY`, `~` text search, `ORDER BY`, date functions (`now()`, `startOfDay()`, etc.), custom fields, and `statusCategory`
 - **Workflow Engine** — Configurable workflows with status transitions, auto-resolution on done, reopen transitions, and per-project/issue-type mapping
-- **Authentication** — Three modes: `permissive` (default, accepts anything), `strict` (validates passwords and tokens), `none` (no auth required). Supports Basic auth, Bearer tokens (PATs), and session cookies.
+- **Authentication** — `strict` by default: validates passwords and API tokens (Basic `user:password`, Jira Cloud style Basic `email:api_token`, Bearer PATs, session cookies), protects administration with a global admin role, and requires browser sign-in for the web UI. `permissive` and `none` are explicit legacy opt-outs for fixtures. See [docs/authentication.md](docs/authentication.md).
+- **Project permissions** — Opt-in Jira Cloud company-managed permission schemes (`JIRA_ENFORCE_PROJECT_PERMISSIONS=true`): per-user grants such as Browse and Create per project, applied to REST v2/v3, search counts, MCP and the web UI, with an admin UI. See [docs/project-permissions.md](docs/project-permissions.md).
 - **File Attachments** — Upload, download, and delete file attachments on issues. Supports `X-Atlassian-Token: no-check` header.
 - **JSON Import** — Import real Jira JSON exports via CLI, HTTP API, or file upload. Auto-creates projects, users, statuses, and other entities on the fly.
 - **Database Snapshots** — Backup and restore database state via the admin API. Useful for test isolation.
@@ -42,9 +43,14 @@ docker run -d -p 8080:8080 -p 8081:8081 -v jira-data:/data \
   ghcr.io/jctanner/jira-emulator:latest
 ```
 
-The image ships with a default API token (`JIRA_TOKEN=jira-emulator-default-token`)
-and `admin` user; it is an emulator for local development and CI, not a
-service to expose publicly. Override `JIRA_TOKEN` and `AUTH_MODE` as needed.
+A fresh database gets an `admin` administrator with password `ADMIN_PASSWORD`
+(default `admin`) and API token `ADMIN_API_TOKEN` (default
+`jira-emulator-default-token`). Authentication is strict by default; set
+`ADMIN_PASSWORD`/`ADMIN_API_TOKEN` for anything shared, and rotate an existing
+volume with `python -m jira_emulator admin ...` (see
+[docs/authentication.md](docs/authentication.md)). `JIRA_USER`/`JIRA_TOKEN`
+are the bundled MCP server's credentials and must match a real user. It is an
+emulator for local development and CI, not a service to expose publicly.
 
 To build locally instead:
 
@@ -176,11 +182,14 @@ All settings are configured via environment variables:
 | `DATABASE_URL` | `sqlite+aiosqlite:///data/jira.db` | SQLAlchemy database URL |
 | `HOST` | `0.0.0.0` | Listen address |
 | `PORT` | `8080` | Listen port |
-| `AUTH_MODE` | `permissive` | Auth mode: `permissive`, `strict`, or `none` |
+| `AUTH_MODE` | `strict` | `strict` validates credentials; `permissive` and `none` are legacy opt-outs that accept unverified identities |
 | `BASE_URL` | `http://localhost:8080` | Base URL for self-links in responses |
 | `SEED_DATA` | `true` | Load seed data on first run |
-| `ADMIN_PASSWORD` | `admin` | Password for the default admin user |
-| `DEFAULT_USER` | `admin` | Default username when no auth is provided |
+| `ADMIN_PASSWORD` | `admin` | Bootstrap administrator password; applied only when the administrator is first created |
+| `ADMIN_API_TOKEN` | unset (legacy `jira-emulator-default-token`) | Bootstrap administrator API token; applied only when first created |
+| `DEFAULT_USER` | `admin` | Bootstrap administrator username; the identity used by `permissive`/`none` without credentials |
+| `JIRA_ENFORCE_PROJECT_PERMISSIONS` | `false` | Enforce Jira Cloud project permission schemes; requires `AUTH_MODE=strict` |
+| `SESSION_MAX_AGE_SECONDS` | `43200` | Browser sign-in session lifetime |
 | `LOG_LEVEL` | `INFO` | Python logging level |
 | `IMPORT_ON_STARTUP` | `false` | Import JSON files from `IMPORT_DIR` on startup |
 | `IMPORT_DIR` | `/data/import` | Directory to scan for JSON imports |

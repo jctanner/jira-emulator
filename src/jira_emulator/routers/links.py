@@ -12,7 +12,7 @@ from jira_emulator.database import get_db
 from jira_emulator.models.issue import Issue
 from jira_emulator.models.link import IssueLink, IssueLinkType
 from jira_emulator.models.user import User
-from jira_emulator.services import issue_service
+from jira_emulator.services import issue_service, permission_service
 from jira_emulator.services.webhook_service import enqueue_event
 
 router = APIRouter(prefix="/rest/api/2")
@@ -118,6 +118,12 @@ async def create_issue_link(
             detail=_jira_error([f"Issue '{outward_key}' not found"]),
         )
 
+    # Both issues are browsable (get_issue hides the others). Jira Cloud's
+    # contract for POST /issueLink: Browse projects for all projects
+    # containing the issues to be linked, and Link issues in both projects.
+    await permission_service.require(db, inward_issue.project_id, permission_service.LINK_ISSUES)
+    await permission_service.require(db, outward_issue.project_id, permission_service.LINK_ISSUES)
+
     existing = (
         await db.execute(
             select(IssueLink).where(
@@ -174,6 +180,15 @@ async def delete_issue_link(
     link_type = await db.get(IssueLinkType, link.link_type_id)
     source = await db.get(Issue, link.inward_issue_id)
     destination = await db.get(Issue, link.outward_issue_id)
+    for side in (source, destination):
+        if side is not None and not await permission_service.can_browse(db, side.project_id):
+            raise HTTPException(
+                status_code=404,
+                detail=_jira_error([f"Issue link with id '{link_id}' not found"]),
+            )
+    for side in (source, destination):
+        if side is not None:
+            await permission_service.require(db, side.project_id, permission_service.LINK_ISSUES)
     payload = {
         "timestamp": int(datetime.utcnow().timestamp() * 1000),
         "webhookEvent": "issuelink_deleted",

@@ -37,6 +37,78 @@ def _jql_matches(jql: str, fields: dict) -> bool:
     return True
 
 
+_ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+# urlContext keys whose values are issue keys (as opposed to ids, property
+# keys or attachment ids, which are never issue references).
+_ISSUE_KEY_CONTEXT_KEYS = {"issue.key", "sourceIssue.key", "destinationIssue.key"}
+
+
+def _referenced_issue_keys(payload: dict) -> set[str]:
+    """Issue keys named in a webhook payload's urlContext."""
+    keys = set()
+    for name, value in (payload.get("urlContext") or {}).items():
+        if name in _ISSUE_KEY_CONTEXT_KEYS and isinstance(value, str) and _ISSUE_KEY_RE.match(value):
+            keys.add(value)
+    return keys
+
+
+def _payload_issue_id(value: object) -> int | None:
+    """A structurally known issue id (ascii digits, int64-safe), else None."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 18:
+        return int(value)
+    return None
+
+
+def _referenced_issue_ids(payload: dict) -> set[int]:
+    """Issue ids named by the *known structural* slots of a webhook payload.
+
+    Only ``issue.id`` and ``issueLink.sourceIssueId``/``destinationIssueId``
+    are consulted — never arbitrary nested values (e.g. an issue property's
+    user-supplied JSON), which must not influence authorization.
+    """
+    ids = set()
+    issue = payload.get("issue")
+    if isinstance(issue, dict):
+        found = _payload_issue_id(issue.get("id"))
+        if found is not None:
+            ids.add(found)
+    link = payload.get("issueLink")
+    if isinstance(link, dict):
+        for name in ("sourceIssueId", "destinationIssueId"):
+            found = _payload_issue_id(link.get(name))
+            if found is not None:
+                ids.add(found)
+    return ids
+
+
+async def recipient_may_receive(db: AsyncSession, owner_user_id: int, payload: dict, project_id: int | None) -> bool:
+    """A dynamic webhook delivers only what its owner may browse.
+
+    Checks the event's project *and every issue the payload names* — a link
+    event names both issues, and its urlContext carries both keys, so a
+    recipient who cannot browse one side must not receive the event at all.
+    Unresolvable references (e.g. an issue deleted by its own event) are
+    ignored.
+    """
+    from jira_emulator.models.issue import Issue
+    from jira_emulator.services.permission_service import BROWSE_PROJECTS, user_has
+
+    if project_id is not None and not await user_has(db, owner_user_id, project_id, BROWSE_PROJECTS):
+        return False
+    project_ids = {project_id} if project_id is not None else set()
+    keys = _referenced_issue_keys(payload)
+    ids = _referenced_issue_ids(payload) | (
+        set((await db.execute(select(Issue.id).where(Issue.key.in_(keys)))).scalars()) if keys else set()
+    )
+    if ids:
+        rows = (await db.execute(select(Issue.id, Issue.project_id).where(Issue.id.in_(ids)))).all()
+        project_ids.update(project for _id, project in rows)
+    allowed = [await user_has(db, owner_user_id, pid, BROWSE_PROJECTS) for pid in project_ids]
+    return all(allowed)
+
+
 EVENTS = {
     "jira:issue_created",
     "jira:issue_updated",
@@ -292,6 +364,17 @@ async def enqueue_event(
             continue
         if webhook.project_id is not None and webhook.project_id != project_id:
             continue
+        if webhook.kind == "dynamic" and (
+            # Ownerless dynamic rows (owner deleted; the FK is SET NULL) can
+            # never be re-authorized, in any mode.
+            webhook.owner_user_id is None
+            or not await recipient_may_receive(db, webhook.owner_user_id, payload, project_id)
+        ):
+            # A dynamic webhook delivers only what its owner may browse
+            # (registrations made before enforcement, or by demoted users) —
+            # including every issue the payload names, not just the event's
+            # own project.
+            continue
         if webhook.jql_filter and issue_fields is not None and not _jql_matches(webhook.jql_filter, issue_fields):
             continue
         fields = _json(webhook.field_ids_filter, []) or []
@@ -320,6 +403,7 @@ async def enqueue_event(
             id=str(uuid.uuid4()),
             webhook_id=first.id,
             owner_user_id=first.owner_user_id,
+            project_id=project_id,
             url=url,
             event=event,
             payload=serialized,

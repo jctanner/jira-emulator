@@ -26,6 +26,10 @@ def main():
     config_parser = subparsers.add_parser("import-config", help="Import v1.0 project configuration")
     config_parser.add_argument("path", help="Path to v1.0 project config JSON file")
 
+    from jira_emulator import admin_cli
+
+    admin_cli.add_parser(subparsers)
+
     args = parser.parse_args()
 
     if args.command == "serve":
@@ -34,6 +38,8 @@ def main():
         _run_import(args)
     elif args.command == "import-config":
         _run_import_config(args)
+    elif args.command == "admin":
+        admin_cli.run(args)
     else:
         parser.print_help()
         sys.exit(1)

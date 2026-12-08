@@ -12,7 +12,7 @@ from jira_emulator.models.component import Component, IssueComponent
 from jira_emulator.models.project import Project
 from jira_emulator.models.user import User
 from jira_emulator.models.version import Version
-from jira_emulator.services import project_service
+from jira_emulator.services import permission_service, project_service
 
 router = APIRouter(prefix="/rest/api/2")
 
@@ -72,7 +72,7 @@ async def _get_component(db: AsyncSession, component_id: str) -> Component:
         .where(Component.id == _parse_component_id(component_id))
     )
     component = result.scalar_one_or_none()
-    if component is None:
+    if component is None or not await permission_service.can_browse(db, component.project_id):
         raise HTTPException(status_code=404, detail=_jira_error([f"No component found with id '{component_id}'."]))
     return component
 
@@ -268,6 +268,9 @@ async def list_components(
             project = await _project_or_404(db, project_id_or_key)
             projects.append(project.id)
         stmt = stmt.where(Component.project_id.in_(projects))
+    visible = await permission_service.visible_project_ids(db)
+    if visible is not None:
+        stmt = stmt.where(Component.project_id.in_(sorted(visible)))
 
     components = list((await db.execute(stmt)).scalars().all())
     if query:
@@ -294,6 +297,7 @@ async def create_component(
         raise HTTPException(status_code=400, detail=_jira_error(["Component project is required."]))
 
     project = await _project_or_404(db, project_key)
+    await permission_service.require(db, project.id, permission_service.ADMINISTER_PROJECTS)
     existing = (
         await db.execute(select(Component).where(Component.project_id == project.id, Component.name == name))
     ).scalar_one_or_none()
@@ -334,6 +338,7 @@ async def create_version(
         raise HTTPException(status_code=400, detail=_jira_error(["Version project is required."]))
 
     project = await _project_or_404(db, str(project_id_or_key))
+    await permission_service.require(db, project.id, permission_service.ADMINISTER_PROJECTS)
     existing = (
         await db.execute(select(Version).where(Version.project_id == project.id, Version.name == name.strip()))
     ).scalar_one_or_none()
@@ -382,6 +387,7 @@ async def update_component(
 ):
     """Update one component."""
     component = await _get_component(db, component_id)
+    await permission_service.require(db, component.project_id, permission_service.ADMINISTER_PROJECTS)
     if "project" in body and body["project"] not in (component.project.key, str(component.project_id)):
         raise HTTPException(
             status_code=400,
@@ -429,6 +435,7 @@ async def delete_component(
 ):
     """Delete one component, optionally moving issue associations."""
     component = await _get_component(db, component_id)
+    await permission_service.require(db, component.project_id, permission_service.ADMINISTER_PROJECTS)
     target = await _get_component(db, moveIssuesTo) if moveIssuesTo else None
     if target is not None and target.project_id != component.project_id:
         raise HTTPException(

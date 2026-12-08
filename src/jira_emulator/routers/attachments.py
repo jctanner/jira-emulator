@@ -14,15 +14,33 @@ from sqlalchemy.orm import selectinload
 from jira_emulator.auth.middleware import get_current_user
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
+from jira_emulator.http_utils import disposition_filename
 from jira_emulator.models.attachment import Attachment
 from jira_emulator.models.user import User
-from jira_emulator.services import history_service, issue_service
+from jira_emulator.services import history_service, issue_service, permission_service
 from jira_emulator.services.issue_service import _format_datetime, _format_user
 from jira_emulator.services.webhook_service import enqueue_event
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/rest/api/2")
+
+# Uploaded files are untrusted: never let the browser sniff them into HTML or
+# run their scripts on the emulator's origin (an SVG or HTML upload would
+# otherwise act as the signed-in user).
+UNTRUSTED_CONTENT_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"}
+
+
+async def _project_of(db: AsyncSession, att: Attachment) -> int:
+    from jira_emulator.models.issue import Issue
+
+    return (await db.execute(select(Issue.project_id).where(Issue.id == att.issue_id))).scalar_one()
+
+
+async def _can_see(db: AsyncSession, att: Attachment) -> bool:
+    """Direct attachment access needs Browse on the attachment's project."""
+    return await permission_service.can_browse(db, await _project_of(db, att))
+
 
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml", "image/bmp", "image/tiff"}
 
@@ -71,6 +89,7 @@ async def upload_attachments(
             status_code=404,
             detail={"errorMessages": [f"Issue Does Not Exist: {issueIdOrKey}"], "errors": {}},
         )
+    await permission_service.require(db, issue.project_id, permission_service.CREATE_ATTACHMENTS)
 
     # Parse multipart form data to get uploaded files
     form = await request.form()
@@ -86,7 +105,8 @@ async def upload_attachments(
 
     for upload in files:
         content = await upload.read()
-        filename = upload.filename or "unnamed"
+        # Never let a client filename escape the attachment directory.
+        filename = os.path.basename(upload.filename or "unnamed") or "unnamed"
         mime = upload.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
         size = len(content)
 
@@ -163,7 +183,7 @@ async def get_attachment_meta(
         select(Attachment).options(selectinload(Attachment.author)).where(Attachment.id == attachment_id)
     )
     att = result.scalar_one_or_none()
-    if att is None:
+    if att is None or not await _can_see(db, att):
         raise HTTPException(status_code=404, detail={"errorMessages": ["Attachment not found"], "errors": {}})
 
     return _format_attachment(att, base_url)
@@ -184,8 +204,15 @@ async def delete_attachment(
 
     result = await db.execute(select(Attachment).where(Attachment.id == attachment_id))
     att = result.scalar_one_or_none()
-    if att is None:
+    if att is None or not await _can_see(db, att):
         raise HTTPException(status_code=404, detail={"errorMessages": ["Attachment not found"], "errors": {}})
+
+    project_id = await _project_of(db, att)
+    if not await permission_service.can(db, project_id, permission_service.DELETE_ALL_ATTACHMENTS) and not (
+        att.author_id == current_user.id
+        and await permission_service.can(db, project_id, permission_service.DELETE_OWN_ATTACHMENTS)
+    ):
+        raise permission_service.PermissionDenied("You do not have permission to delete this attachment.")
 
     # Record history before deletion
     await history_service.record_change(
@@ -215,7 +242,7 @@ async def delete_attachment(
             "attachment": {"id": str(att.id), "filename": att.filename},
             "urlContext": {"attachment.id": att.id},
         },
-        project_id=att.issue_id,
+        project_id=project_id,
     )
 
     return Response(status_code=204)
@@ -236,7 +263,7 @@ async def get_attachment_content(
 
     result = await db.execute(select(Attachment).where(Attachment.id == attachment_id))
     att = result.scalar_one_or_none()
-    if att is None:
+    if att is None or not await _can_see(db, att):
         raise HTTPException(status_code=404, detail={"errorMessages": ["Attachment not found"], "errors": {}})
 
     disk_path = os.path.join(settings.ATTACHMENT_DIR, att.file_path)
@@ -250,7 +277,10 @@ async def get_attachment_content(
         path=disk_path,
         media_type=att.mime_type,
         filename=att.filename,
-        headers={"Content-Disposition": f'attachment; filename="{att.filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{disposition_filename(att.filename)}"',
+            **UNTRUSTED_CONTENT_HEADERS,
+        },
     )
 
 
@@ -269,7 +299,7 @@ async def get_attachment_thumbnail(
 
     result = await db.execute(select(Attachment).where(Attachment.id == attachment_id))
     att = result.scalar_one_or_none()
-    if att is None:
+    if att is None or not await _can_see(db, att):
         raise HTTPException(
             status_code=404,
             detail={"errorMessages": ["Attachment not found"], "errors": {}},
@@ -288,7 +318,7 @@ async def get_attachment_thumbnail(
             detail={"errorMessages": ["Attachment file missing from disk"], "errors": {}},
         )
 
-    return FileResponse(path=disk_path, media_type=att.mime_type)
+    return FileResponse(path=disk_path, media_type=att.mime_type, headers=UNTRUSTED_CONTENT_HEADERS)
 
 
 # ---------------------------------------------------------------------------

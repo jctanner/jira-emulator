@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+
+{% block title %}Project Permissions - Jira Emulator{% endblock %}
+
+{% block content %}
+<p><a href="/admin/import">← Back to administration</a></p>
+<h1>Project Permissions</h1>
+
+{% if enforced %}
+<div class="result-banner result-banner-success">
+    Enforcement is <strong>on</strong> (<code>JIRA_ENFORCE_PROJECT_PERMISSIONS=true</code>). Users without a grant
+    cannot see or change a project. Administrators have every project permission.
+</div>
+{% else %}
+<div class="result-banner result-banner-error">
+    Enforcement is <strong>off</strong>. Schemes and grants can be prepared here, but every authenticated user can
+    still use every project until the emulator runs with <code>AUTH_MODE=strict</code> and
+    <code>JIRA_ENFORCE_PROJECT_PERMISSIONS=true</code>.
+</div>
+{% endif %}
+{% if message %}<div class="result-banner result-banner-success">{{ message }}</div>{% endif %}
+{% if error %}<div class="result-banner result-banner-error">{{ error }}</div>{% endif %}
+
+<div class="card">
+    <h2>Project Assignments</h2>
+    <p>Each project uses one permission scheme. Projects without an assignment use the default scheme.</p>
+    <table>
+        <thead><tr><th>Project</th><th>Name</th><th>Permission scheme</th><th></th></tr></thead>
+        <tbody>
+        {% for project in projects %}
+        <tr>
+            <td><a href="/project/{{ project.key }}">{{ project.key }}</a></td>
+            <td>{{ project.name }}</td>
+            <td colspan="2">
+                <form method="post" action="/admin/permissions/assign" style="display: flex; gap: var(--ds-space-100); align-items: center; margin: 0;">
+                    <input type="hidden" name="project_key" value="{{ project.key }}">
+                    <select name="scheme_id" aria-label="Permission scheme for {{ project.key }}">
+                        {% for scheme in schemes %}
+                        <option value="{{ scheme.id }}" {% if scheme.id == project.scheme_id %}selected{% endif %}>{{ scheme.name }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="btn">Assign</button>
+                </form>
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+
+<div class="card">
+    <h2>Permission Schemes</h2>
+    <table>
+        <thead><tr><th>Name</th><th>Description</th><th>Grants</th><th>Projects</th></tr></thead>
+        <tbody>
+        {% for scheme in schemes %}
+        <tr>
+            <td><a href="/admin/permissions/{{ scheme.id }}">{{ scheme.name }}</a>{% if scheme.is_default %} <span class="lozenge lozenge-default">Default</span>{% endif %}</td>
+            <td>{{ scheme.description or '—' }}</td>
+            <td>{{ scheme.grant_count }}</td>
+            <td>{{ scheme.projects | join(', ') if scheme.projects else '—' }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+
+    <h3>New scheme</h3>
+    <form method="post" action="/admin/permissions" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--ds-space-100); align-items: end;">
+        <div class="form-field" style="margin-bottom: 0;">
+            <label for="new-scheme-name">Name</label>
+            <input id="new-scheme-name" type="text" name="name" required style="width: 100%;">
+        </div>
+        <div class="form-field" style="margin-bottom: 0;">
+            <label for="new-scheme-description">Description</label>
+            <input id="new-scheme-description" type="text" name="description" placeholder="Optional" style="width: 100%;">
+        </div>
+        <div><button type="submit" class="btn btn-primary">Create scheme</button></div>
+    </form>
+</div>
+{% endblock %}

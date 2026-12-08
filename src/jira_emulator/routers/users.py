@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from jira_emulator.auth.middleware import get_current_user
+from jira_emulator.auth.middleware import get_current_user, require_admin
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
 from jira_emulator.models.user import User
@@ -39,7 +39,7 @@ def _jira_error(messages: list[str], errors: dict | None = None) -> dict:
 async def create_user(
     body: CreateUserRequest,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Create a new user."""
@@ -94,7 +94,7 @@ async def update_user(
     body: UpdateUserRequest,
     username: str = Query(...),
     request: Request = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Update a user's email and/or display name."""
@@ -126,7 +126,7 @@ async def admin_change_password(
     body: ChangePasswordRequest,
     username: str = Query(...),
     request: Request = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Admin: change a user's password."""
@@ -149,6 +149,9 @@ async def admin_change_password(
             status_code=400,
             detail=_jira_error(["Failed to change password."]),
         )
+    from jira_emulator.auth.sessions import delete_user_sessions
+
+    delete_user_sessions(user.id)
 
     return Response(status_code=204)
 
