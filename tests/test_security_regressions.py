@@ -5,7 +5,11 @@ import pytest
 from sqlalchemy import select
 
 from tests.conftest import app_client
-from tests.test_project_permissions import ADMIN, DRAFT, ENFORCED, SUBMIT, _setup
+from tests.test_project_permissions import ADMIN, DRAFT, ENFORCED, STRICT_ADMIN_ENV, SUBMIT, _setup, basic
+
+# The plain strict fixture (no enforcement) keeps the default bootstrap
+# password, so its tests use their own header.
+STRICT_ADMIN = basic("admin", "admin")
 
 
 async def _grant(client: httpx.AsyncClient, scheme_id: int, account_id: str, *permissions: str) -> None:
@@ -36,7 +40,7 @@ async def test_self_password_change_needs_current_password_and_revokes_sessions(
     await _login(strict_client, "admin", "admin")
     resp = await strict_client.put("/rest/api/2/myself/password", json={"password": "pwned"})
     assert resp.status_code == 403
-    assert (await strict_client.get("/rest/api/2/myself", headers=ADMIN)).status_code == 200
+    assert (await strict_client.get("/rest/api/2/myself", headers=STRICT_ADMIN)).status_code == 200
     resp = await strict_client.put(
         "/rest/api/2/myself/password", json={"password": "rotated", "currentPassword": "admin"}
     )
@@ -49,18 +53,18 @@ async def test_uploaded_content_is_sandboxed(strict_client):
     key = (
         await strict_client.post(
             "/rest/api/2/issue",
-            headers=ADMIN,
+            headers=STRICT_ADMIN,
             json={"fields": {"project": {"key": "TEST"}, "issuetype": {"name": "Task"}, "summary": "x"}},
         )
     ).json()["key"]
     up = await strict_client.post(
         f"/rest/api/2/issue/{key}/attachments",
-        headers={**ADMIN, "X-Atlassian-Token": "no-check"},
+        headers={**STRICT_ADMIN, "X-Atlassian-Token": "no-check"},
         files={"file": ("x.svg", b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>", "image/svg+xml")},
     )
     att = up.json()[0]["id"]
     for path in [f"/rest/api/2/attachment/content/{att}", f"/rest/api/2/attachment/thumbnail/{att}"]:
-        resp = await strict_client.get(path, headers=ADMIN)
+        resp = await strict_client.get(path, headers=STRICT_ADMIN)
         assert resp.headers["x-content-type-options"] == "nosniff", path
         assert resp.headers["content-security-policy"] == "sandbox", path
     await _login(strict_client, "admin", "admin")
@@ -229,10 +233,10 @@ async def test_request_audit_never_keeps_passwords(strict_client):
     await strict_client.post("/rest/auth/1/session", json={"username": "admin", "password": "admin"})
     await strict_client.post(
         "/rest/api/2/user",
-        headers=ADMIN,
+        headers=STRICT_ADMIN,
         json={"name": "u1", "password": "top-secret-pw", "emailAddress": "u1@example.com", "displayName": "u1"},
     )
-    entries = (await strict_client.get("/api/admin/requests", headers=ADMIN)).json()
+    entries = (await strict_client.get("/api/admin/requests", headers=STRICT_ADMIN)).json()
     text = str(entries)
     assert "top-secret-pw" not in text and '"password": "admin"' not in text and "redacted" in text
 
@@ -242,7 +246,7 @@ async def test_dynamic_webhooks_registered_before_enforcement_do_not_leak(tmp_pa
     from jira_emulator.models.webhook import WebhookOutbox
 
     url = f"sqlite+aiosqlite:///{tmp_path}/jira.db"
-    async with app_client(AUTH_MODE="strict", DATABASE_URL=url, WEBHOOKS_ENABLED="true") as client:
+    async with app_client(**STRICT_ADMIN_ENV, DATABASE_URL=url, WEBHOOKS_ENABLED="true") as client:
         await _setup(client)
         resp = await client.post(
             "/rest/api/2/webhook",
@@ -279,6 +283,113 @@ async def test_web_comment_parent_must_belong_to_the_issue(enforced):
     other = (
         await client.post(f"/rest/api/2/issue/{data['eng'][0]}/comment", headers=ADMIN, json={"body": "hidden"})
     ).json()["id"]
-    await _login(client, "admin", "admin")
+    await _login(client, "admin", "admin-test-password")
     resp = await client.post(f"/issue/{data['rfe'][0]}/comment", data={"body": "reply", "parentId": other})
     assert resp.status_code == 400
+
+
+async def test_rollback_with_a_foreign_history_id_is_a_404(enforced):
+    """A history id from another (hidden) issue must look exactly like a missing one."""
+    client, data = enforced
+    from jira_emulator.database import get_session_factory
+    from jira_emulator.models.issue_history import IssueHistory
+
+    await client.post(
+        f"/rest/api/3/permissionscheme/{data['scheme_id']}/permission",
+        headers=ADMIN,
+        json={"permission": "EDIT_ISSUES", "holder": {"type": "user", "parameter": data["submit"]}},
+    )
+    from jira_emulator.models.issue import Issue
+
+    # Generate a history entry on the hidden issue (edits record history).
+    await client.put(f"/rest/api/2/issue/{data['eng'][0]}", headers=ADMIN, json={"fields": {"summary": "edited"}})
+    async with get_session_factory()() as db:
+        hidden_id = (await db.execute(select(Issue.id).where(Issue.key == data["eng"][0]))).scalar_one()
+        foreign = (
+            await db.execute(select(IssueHistory.id).where(IssueHistory.issue_id == hidden_id).limit(1))
+        ).scalar_one()
+    await _login(client, "rfe-submit-bot", "submit-pw")
+    foreign_resp = await client.post(f"/issue/{data['rfe'][0]}/rollback/{foreign}")
+    missing_resp = await client.post(f"/issue/{data['rfe'][0]}/rollback/999999")
+    assert foreign_resp.status_code == missing_resp.status_code == 404
+
+
+async def test_strict_without_enforcement_does_not_create_users_implicitly(strict_client):
+    """User management is admin-only in strict mode, with or without the flag."""
+    from tests.test_strict_auth import _create_user
+
+    await _create_user(strict_client, "alice")
+    alice = basic("alice", "pw-" + "x" * 8)
+    resp = await strict_client.post(
+        "/rest/api/2/issue",
+        headers=alice,
+        json={
+            "fields": {
+                "project": {"key": "RHAIRFE"},
+                "issuetype": {"name": "Task"},
+                "summary": "names an unknown assignee",
+                "assignee": {"name": "ghost-user"},
+            }
+        },
+    )
+    assert resp.status_code in (400, 403)
+    assert (await strict_client.get("/rest/api/2/user?username=ghost-user", headers=STRICT_ADMIN)).status_code == 404
+
+
+async def test_webhook_link_events_do_not_leak_the_hidden_side(tmp_path):
+    """A dynamic webhook owner who cannot browse one side gets no link event at all."""
+    from jira_emulator.database import get_session_factory
+    from jira_emulator.models.webhook import WebhookOutbox
+
+    url = f"sqlite+aiosqlite:///{tmp_path}/jira.db"
+    async with app_client(**STRICT_ADMIN_ENV, DATABASE_URL=url) as client:
+        data = await _setup(client)
+        resp = await client.post(
+            "/rest/api/2/webhook",
+            headers=DRAFT,
+            json={
+                "url": "https://example.test/hook",
+                "webhooks": [{"jqlFilter": "", "events": ["issuelink_created"]}],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+    async with app_client(DATABASE_URL=url, **ENFORCED) as client:
+        link = await client.post(
+            "/rest/api/2/issueLink",
+            headers=ADMIN,
+            json={
+                "type": {"name": "Blocks"},
+                "inwardIssue": {"key": data["rfe"][0]},
+                "outwardIssue": {"key": data["eng"][0]},
+            },
+        )
+        assert link.status_code == 201, link.text
+        async with get_session_factory()() as db:
+            payloads = [row.payload for row in (await db.execute(select(WebhookOutbox))).scalars()]
+    assert payloads == []
+
+
+async def test_linking_requires_link_issues_in_both_projects(enforced):
+    """Jira Cloud: link creation needs Link issues in every project involved."""
+    client, data = enforced
+    await client.post(
+        f"/rest/api/3/permissionscheme/{data['scheme_id']}/permission",
+        headers=ADMIN,
+        json={"permission": "LINK_ISSUES", "holder": {"type": "user", "parameter": data["submit"]}},
+    )
+    # Give submit Browse on the default scheme too, so both sides are visible
+    # and the denial can only come from the missing Link issues grant.
+    schemes = (await client.get("/rest/api/3/permissionscheme", headers=ADMIN)).json()["permissionSchemes"]
+    default_scheme = next(s["id"] for s in schemes if s["name"] == "Default Permission Scheme")
+    await client.post(
+        f"/rest/api/3/permissionscheme/{default_scheme}/permission",
+        headers=ADMIN,
+        json={"permission": "BROWSE_PROJECTS", "holder": {"type": "user", "parameter": data["submit"]}},
+    )
+    body = {"type": {"name": "Blocks"}, "inwardIssue": {"key": data["rfe"][0]}, "outwardIssue": {"key": data["eng"][0]}}
+    # submit has Link issues on RHAIRFE only, not on RHOAIENG (default scheme).
+    denied = await client.post("/rest/api/2/issueLink", headers=SUBMIT, json=body)
+    assert denied.status_code == 403
+    # An administrator (unrestricted) can link.
+    allowed = await client.post("/rest/api/2/issueLink", headers=ADMIN, json=body)
+    assert allowed.status_code == 201

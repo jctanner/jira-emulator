@@ -143,8 +143,10 @@ def enforcement_enabled() -> bool:
 
 
 async def install_context(db: AsyncSession, user: User) -> AccessContext | None:
-    """Called after authentication; a no-op unless enforcement is on."""
-    if not enforcement_enabled():
+    """Called after authentication. Strict mode always installs a context
+    (``unrestricted`` marks the global admin role); enforcement off simply
+    means the context is not consulted for project access."""
+    if get_settings().AUTH_MODE != "strict":
         _context.set(None)
         return None
     from jira_emulator.services.auth_service import is_admin
@@ -154,15 +156,27 @@ async def install_context(db: AsyncSession, user: User) -> AccessContext | None:
     return ctx
 
 
+def clear_context() -> None:
+    """Reset the context explicitly (anonymous routes), never inheriting one."""
+    _context.set(None)
+
+
 def current_context() -> AccessContext | None:
     return _context.get()
 
 
 async def visible_project_ids(db: AsyncSession) -> frozenset[int] | None:
-    """Project ids the current user may browse, or ``None`` when unrestricted."""
+    """Project ids the current user may browse, or ``None`` when unrestricted.
+
+    Enforcement off keeps the legacy behaviour (everything visible). With
+    enforcement on and no context installed the answer is *nothing*: the
+    evaluator fails closed, so a route that forgets its auth dependency can
+    never widen access."""
+    if not enforcement_enabled():
+        return None
     ctx = _context.get()
     if ctx is None:
-        return None
+        return frozenset()
     return await ctx.browsable_project_ids(db)
 
 
@@ -189,8 +203,13 @@ async def user_has(db: AsyncSession, user_id: int | None, project_id: int | None
 
 
 async def can(db: AsyncSession, project_id: int, permission: str) -> bool:
+    if not enforcement_enabled():
+        return True
     ctx = _context.get()
-    return ctx is None or await ctx.has(db, project_id, permission)
+    if ctx is None:
+        # Fail closed: enforcement is on but no context was installed.
+        return False
+    return await ctx.has(db, project_id, permission)
 
 
 async def can_browse(db: AsyncSession, project_id: int) -> bool:
@@ -301,9 +320,11 @@ async def _projects_with(db: AsyncSession, user_id: int, permission: str) -> fro
 async def projects_with_all(db: AsyncSession, user: User, permissions: list[str]) -> list[Project]:
     """Projects where the user holds every listed permission (POST /permissions/project)."""
     projects = (await db.execute(select(Project).order_by(Project.key))).scalars().all()
+    if not enforcement_enabled():
+        return list(projects)
     ctx = _context.get()
     if ctx is None:
-        return list(projects)
+        return []
     result = []
     for project in projects:
         held = await ctx.permissions(db, project.id)
@@ -346,13 +367,14 @@ async def validate_grant(db: AsyncSession, permission: object, holder_type: obje
 async def add_grant(
     db: AsyncSession, scheme: PermissionScheme, permission: str, holder_type: str, account_id: str
 ) -> PermissionGrant:
-    await validate_grant(db, permission, holder_type, account_id)
+    user = await validate_grant(db, permission, holder_type, account_id)
+    canonical_id = str(user.id)
     if any(
-        g.permission == permission and g.holder_type == holder_type and g.holder_parameter == account_id
+        g.permission == permission and g.holder_type == holder_type and g.holder_parameter == canonical_id
         for g in scheme.grants
     ):
         raise ValueError("The same permission grant is present.")
-    grant = PermissionGrant(permission=permission, holder_type=holder_type, holder_parameter=account_id)
+    grant = PermissionGrant(permission=permission, holder_type=holder_type, holder_parameter=canonical_id)
     scheme.grants.append(grant)
     await db.flush()
     return grant

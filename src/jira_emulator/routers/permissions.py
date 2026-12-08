@@ -113,13 +113,16 @@ async def _add_grants(db: AsyncSession, scheme: PermissionScheme, grants: list) 
         if not isinstance(body, dict):
             raise _error(400, "The permission grant is invalid.")
         holder = body.get("holder") if isinstance(body.get("holder"), dict) else {}
+        value, parameter = holder.get("value"), holder.get("parameter")
+        if value is not None and parameter is not None and value != parameter:
+            raise _error(400, "The holder's value and parameter do not match.")
         try:
             await perms.add_grant(
                 db,
                 scheme,
                 body.get("permission"),
                 holder.get("type"),
-                holder.get("value") or holder.get("parameter"),
+                value or parameter,
             )
         except ValueError as exc:
             raise _error(400, str(exc))
@@ -376,7 +379,7 @@ async def my_permissions(
     strict = get_settings().AUTH_MODE == "strict"
     admin = await auth_service.is_admin(db, current_user) if strict else True
     ctx = perms.current_context()
-    if project_ids is None and ctx is not None and not ctx.unrestricted:
+    if project_ids is None and ctx is not None and not ctx.unrestricted and perms.enforcement_enabled():
         from jira_emulator.models.project import Project
 
         project_ids = list((await db.execute(select(Project.id))).scalars().all())
@@ -386,7 +389,9 @@ async def my_permissions(
         entry = _permission_entry(key)
         if key in perms.GLOBAL_PERMISSIONS:
             have = admin if key in ("ADMINISTER", "SYSTEM_ADMIN") else True
-        elif ctx is None or ctx.unrestricted:
+        elif not perms.enforcement_enabled() or ctx is None or ctx.unrestricted:
+            # Enforcement off keeps the legacy answer: every authenticated
+            # user holds every project permission.
             have = True
         else:
             have = False

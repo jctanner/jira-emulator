@@ -21,6 +21,7 @@ from jira_emulator.models.project import Project, ProjectIssueType, ProjectWorkf
 from jira_emulator.models.remote_link import RemoteLink  # noqa: F401
 from jira_emulator.models.resolution import Resolution  # noqa: F401
 from jira_emulator.models.role import Role, UserRole  # noqa: F401
+from jira_emulator.models.session_epoch import SessionEpoch  # noqa: F401
 from jira_emulator.models.sprint import IssueSprint, Sprint  # noqa: F401
 from jira_emulator.models.status import Status  # noqa: F401
 from jira_emulator.models.user import User  # noqa: F401

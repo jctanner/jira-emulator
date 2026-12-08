@@ -1,6 +1,7 @@
 """FastAPI application factory."""
 
 import asyncio
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -126,6 +127,26 @@ async def lifespan(app: FastAPI):
                         await db.commit()
                         rows = await claim_due(db)
                     for row in rows:
+                        # Re-authorize dynamic deliveries at send time: a
+                        # grant removed after the event was queued (or an
+                        # enforcement-enabled restart) must stop the delivery.
+                        if row.owner_user_id is not None and row.payload:
+                            from jira_emulator.services.webhook_service import recipient_may_receive
+
+                            async with factory() as db:
+                                try:
+                                    payload = json.loads(row.payload) if row.payload else {}
+                                except ValueError:
+                                    payload = {}
+                                fresh_row = await db.get(WebhookOutbox, row.id)
+                                if fresh_row is None or not await recipient_may_receive(
+                                    db, row.owner_user_id, payload, None
+                                ):
+                                    if fresh_row is not None:
+                                        fresh_row.state = "dropped"
+                                        fresh_row.last_error = "recipient no longer authorized"
+                                        await db.commit()
+                                    continue
                         ok, status, error = await deliver_once(row)
                         async with factory() as db:
                             fresh = await db.get(WebhookOutbox, row.id)

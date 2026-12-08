@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jira_emulator.auth.middleware import get_current_user, get_optional_user
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
+from jira_emulator.models.issue import Issue
 from jira_emulator.models.issue_type import IssueType
 from jira_emulator.models.label import Label
 from jira_emulator.models.priority import Priority
@@ -170,10 +171,16 @@ async def list_labels(
 
     ``query`` is a case-insensitive *prefix* filter applied before
     pagination. ``scope`` (RECENT_PROJECTS / ALL_BROWSEABLE_PROJECTS) is
-    accepted; the emulator has no per-project browse permissions, so every
-    scope sees all labels.
+    accepted. Labels belong to issues, so with project permission
+    enforcement on, only labels from projects the caller may browse are
+    listed.
     """
-    stmt = select(Label.label).distinct()
+    stmt = select(Label.label).distinct().join(Issue, Issue.id == Label.issue_id)
+    from jira_emulator.services.permission_service import visible_project_ids
+
+    visible = await visible_project_ids(db)
+    if visible is not None:
+        stmt = stmt.where(Issue.project_id.in_(sorted(visible)))
     if query:
         escaped = query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         stmt = stmt.where(func.lower(Label.label).like(f"{escaped}%", escape="\\"))

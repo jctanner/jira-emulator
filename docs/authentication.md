@@ -108,8 +108,10 @@ The session cookie is `JSESSIONID` (HttpOnly, SameSite=Lax, Secure when
 `BASE_URL` is https), lasts `SESSION_MAX_AGE_SECONDS` (default 12 hours),
 and lives in memory: a restart, reset or restore signs everyone out.
 `/admin/*` needs the admin role. Form posts whose `Origin`/`Referer` is not
-the emulator's own host or `BASE_URL` are rejected (CSRF). Pages and forms
-act as the signed-in user, so issues created in the UI have that reporter.
+the emulator's own origin or `BASE_URL` are rejected (CSRF) — including
+`/login` and `/logout`, so a foreign page can neither sign a victim into an
+attacker's account nor force a sign-out. Pages and forms act as the signed-in
+user, so issues created in the UI have that reporter.
 
 Browser hardening in strict mode:
 
@@ -123,7 +125,21 @@ Browser hardening in strict mode:
   served with `X-Content-Type-Options: nosniff` and
   `Content-Security-Policy: sandbox`.
 - The request audit (`/api/admin/requests`) never keeps bodies of session
-  logins, password changes, user creation or token creation.
+  logins, password changes, user creation, token creation or webhook
+  registration (which carries a signing secret).
+- Any password change — REST, web UI, or the admin CLI in another process —
+  signs out that user's browser sessions immediately (a per-user session
+  epoch is persisted in the database).
+
+## Production posture of the shipped container
+
+The container image runs its MCP sidecar (`EXPOSE 8081`) with the
+administrator identity and, by default, the well-known bootstrap token, and
+the sidecar itself has no inbound authentication. That is fine for local
+development. For any shared or network-exposed deployment: set
+`ADMIN_PASSWORD` and `ADMIN_API_TOKEN` (or rotate with the admin CLI), point
+the sidecar's `JIRA_USER`/`JIRA_TOKEN` at a dedicated bot identity, and do
+not expose port 8081 to untrusted networks.
 
 ## Migrating an existing deployment
 

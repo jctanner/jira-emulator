@@ -14,8 +14,15 @@ import pytest
 
 from tests.conftest import app_client
 
-ADMIN = {"Authorization": "Basic " + base64.b64encode(b"admin:admin").decode()}
-ENFORCED = {"AUTH_MODE": "strict", "JIRA_ENFORCE_PROJECT_PERMISSIONS": "true"}
+# The enforcement gate refuses well-known bootstrap credentials, so strict
+# fixtures run with an explicit administrator password and token.
+STRICT_ADMIN_ENV = {
+    "AUTH_MODE": "strict",
+    "ADMIN_PASSWORD": "admin-test-password",
+    "ADMIN_API_TOKEN": "admin-test-token",
+}
+ENFORCED = {**STRICT_ADMIN_ENV, "JIRA_ENFORCE_PROJECT_PERMISSIONS": "true"}
+ADMIN = {"Authorization": "Basic " + base64.b64encode(b"admin:admin-test-password").decode()}
 
 
 def basic(user: str, secret: str) -> dict:
@@ -445,7 +452,7 @@ async def test_grant_removal_takes_effect_immediately(enforced):
 
 
 async def test_flag_off_keeps_existing_authorization():
-    async with app_client(AUTH_MODE="strict") as client:
+    async with app_client(**STRICT_ADMIN_ENV) as client:
         data = await _setup(client)
         assert len((await client.get("/rest/api/2/project", headers=OUTSIDER)).json()) == 5
         assert (await client.get(f"/rest/api/2/issue/{data['eng'][0]}", headers=DRAFT)).status_code == 200
@@ -462,7 +469,12 @@ async def test_existing_database_without_permission_tables(tmp_path):
 
     db_file = tmp_path / "jira.db"
     url = f"sqlite+aiosqlite:///{db_file}"
-    async with app_client(AUTH_MODE="permissive", DATABASE_URL=url) as client:
+    async with app_client(
+        AUTH_MODE="permissive",
+        DATABASE_URL=url,
+        ADMIN_PASSWORD="admin-test-password",
+        ADMIN_API_TOKEN="admin-test-token",
+    ) as client:
         await _user(client, "rfe-draft-bot", "draft-pw")
         keys = [await _issue(client, "RHAIRFE", f"legacy {i}", "Feature Request") for i in range(3)]
     conn = sqlite3.connect(db_file)
@@ -527,7 +539,7 @@ async def test_web_ui_respects_permissions(enforced):
 
 async def test_admin_ui_manages_schemes(enforced):
     client, data = enforced
-    await _web_login(client, "admin", "admin")
+    await _web_login(client, "admin", "admin-test-password")
     page = await client.get("/admin/permissions")
     assert page.status_code == 200 and "Enforcement is <strong>on</strong>" in page.text and "RFE bots" in page.text
     resp = await client.post("/admin/permissions", data={"name": "Engineering", "description": "eng"})
@@ -553,3 +565,41 @@ async def test_admin_ui_manages_schemes(enforced):
     assert (await client.post(f"/admin/permissions/{eng_id}/grants/{grant_id}/delete")).status_code == 303
     assert (await client.post(f"/admin/permissions/{eng_id}/delete")).status_code == 303
     assert (await client.get("/rest/api/2/project", headers=OUTSIDER)).json() == []
+
+
+@pytest.mark.parametrize("version", [2, 3])
+async def test_label_list_is_scoped_to_browsable_projects(enforced, version):
+    """Labels are issue data: a bot must not enumerate labels from hidden projects."""
+    client, data = enforced
+    await client.put(
+        f"/rest/api/2/issue/{data['eng'][0]}",
+        headers=ADMIN,
+        json={"fields": {"labels": ["eng-secret-label"]}},
+    )
+    await client.put(
+        f"/rest/api/2/issue/{data['rfe'][0]}",
+        headers=ADMIN,
+        json={"fields": {"labels": ["rfe-public-label"]}},
+    )
+    resp = await client.get(f"/rest/api/{version}/label", headers=DRAFT)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["values"] == ["rfe-public-label"]
+    assert body["total"] == 1
+    # Prefix probing reveals nothing either.
+    probe = await client.get(f"/rest/api/{version}/label", params={"query": "eng"}, headers=DRAFT)
+    assert probe.json()["values"] == []
+    # With no grants at all, no labels are visible.
+    outsider = await client.get(f"/rest/api/{version}/label", headers=OUTSIDER)
+    assert outsider.json()["values"] == []
+
+
+async def test_enforcement_fails_closed_without_a_context():
+    """With enforcement on, a missing permission context denies, never allows."""
+    async with app_client(**ENFORCED):
+        from jira_emulator.database import get_session_factory
+        from jira_emulator.services import permission_service as perms
+
+        async with get_session_factory()() as db:
+            assert await perms.visible_project_ids(db) == frozenset()
+            assert not await perms.can(db, 1, perms.BROWSE_PROJECTS)

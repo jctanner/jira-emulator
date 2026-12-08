@@ -115,3 +115,21 @@ async def test_permissive_ui_stays_open():
     async with app_client(AUTH_MODE="permissive") as client:
         assert (await client.get("/")).status_code == 200
         assert (await client.get("/login")).status_code == 303
+
+
+async def test_login_and_logout_cross_site_posts_rejected(strict_client: httpx.AsyncClient):
+    """Login/logout CSRF: a foreign origin cannot sign a victim in or out."""
+    evil = {"Origin": "https://evil.example"}
+    resp = await strict_client.post("/login", data={"username": "admin", "password": "admin"}, headers=evil)
+    assert resp.status_code == 403
+    assert "JSESSIONID" not in resp.headers.get("set-cookie", "")
+
+    resp = await strict_client.post("/logout", headers=evil)
+    assert resp.status_code == 403
+
+    # Same-origin sign-in still works and replaces any prior session.
+    resp = await strict_client.post(
+        "/login", data={"username": "admin", "password": "admin"}, headers={"Origin": "http://testserver"}
+    )
+    assert resp.status_code == 303
+    assert "JSESSIONID" in resp.headers.get("set-cookie", "")

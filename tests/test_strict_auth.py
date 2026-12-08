@@ -357,3 +357,97 @@ async def test_admin_cli_enrol_and_rotate(tmp_path):
         assert (await client.get("/rest/api/2/myself", headers=basic("admin", "rotated-admin"))).status_code == 200
         # The bot is not an administrator.
         assert (await client.get("/api/admin/requests", headers=bearer(token))).status_code == 403
+
+
+async def test_session_cookie_with_bad_authorization_header_is_rejected(strict_client):
+    """A request that supplies credentials is judged on them, even with a live session."""
+    resp = await strict_client.post("/rest/auth/1/session", json={"username": "admin", "password": "admin"})
+    assert resp.status_code == 200
+    cookie = {"JSESSIONID": resp.json()["session"]["value"]}
+
+    assert (await strict_client.get("/rest/auth/1/session", cookies=cookie)).status_code == 200
+    bad_bearer = await strict_client.get("/rest/auth/1/session", cookies=cookie, headers=bearer("bogus"))
+    assert bad_bearer.status_code == 401
+    bad_basic = await strict_client.get("/rest/api/2/myself", cookies=cookie, headers=basic("admin", "wrong"))
+    assert bad_basic.status_code == 401
+    good_basic = await strict_client.get("/rest/api/2/myself", cookies=cookie, headers=ADMIN)
+    assert good_basic.status_code == 200
+
+
+async def test_malformed_basic_encoding_is_rejected(strict_client):
+    """Credentials wrapped in malformed base64 never authenticate (b64decode validates)."""
+    valid = base64.b64encode(b"admin:admin").decode()
+    for malformed in (valid + "!garbage", "YWR!taW46YWRtaW4=", valid[:-1]):
+        header = {"Authorization": "Basic " + malformed}
+        assert (await strict_client.get("/rest/api/2/myself", headers=header)).status_code == 401, malformed
+
+
+async def test_oversized_password_is_a_401_not_a_400(strict_client):
+    """bcrypt refuses >72-byte secrets; that must look like a wrong password."""
+    long_secret = "x" * 80
+    assert (await strict_client.get("/rest/api/2/myself", headers=basic("admin", long_secret))).status_code == 401
+
+
+async def test_cli_password_rotation_ends_live_sessions(tmp_path):
+    """A CLI rotation (separate process) invalidates sessions the server already issued."""
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/jira.db"
+    async with app_client(AUTH_MODE="strict", DATABASE_URL=db_url) as client:
+        resp = await client.post("/rest/auth/1/session", json={"username": "admin", "password": "admin"})
+        cookie = {"JSESSIONID": resp.json()["session"]["value"]}
+        assert (await client.get("/rest/api/2/myself", cookies=cookie)).status_code == 200
+
+        r = _cli(db_url, "set-password", "admin", "--password-stdin", stdin="rotated-admin\n")
+        assert r.returncode == 0, r.stderr
+
+        # The pre-rotation session is dead without a server restart.
+        assert (await client.get("/rest/api/2/myself", cookies=cookie)).status_code == 401
+        login = await client.post("/rest/auth/1/session", json={"username": "admin", "password": "rotated-admin"})
+        assert login.status_code == 200
+
+
+async def test_enforcement_refuses_well_known_admin_credentials(tmp_path):
+    """The permission model is only as good as the administrator identity."""
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/jira.db"
+    # A volume bootstrapped with the default password and token.
+    async with app_client(AUTH_MODE="strict", DATABASE_URL=db_url):
+        pass
+    with pytest.raises(RuntimeError, match="refuses to start"):
+        async with app_client(AUTH_MODE="strict", JIRA_ENFORCE_PROJECT_PERMISSIONS="true", DATABASE_URL=db_url):
+            pass
+    # A strong password alone is not enough while the default token is active.
+    db2 = f"sqlite+aiosqlite:///{tmp_path}/jira2.db"
+    async with app_client(AUTH_MODE="strict", DATABASE_URL=db2, ADMIN_PASSWORD="a-strong-password"):
+        pass
+    with pytest.raises(RuntimeError, match="refuses to start"):
+        async with app_client(
+            AUTH_MODE="strict",
+            JIRA_ENFORCE_PROJECT_PERMISSIONS="true",
+            DATABASE_URL=db2,
+            ADMIN_PASSWORD="a-strong-password",
+        ):
+            pass
+
+
+async def test_every_route_declares_an_authenticating_dependency():
+    """Route inventory: no /rest or /api route forgets authentication."""
+    from jira_emulator.app import create_app
+
+    app = create_app()
+    authenticators = {"get_current_user", "require_admin", "get_optional_user", "_webhook_user", "web_access"}
+    # Anonymous by design: sign-in/out, the anonymous health probe, and the
+    # reset route, which authenticates and checks the admin role itself.
+    anonymous = {
+        "/login",
+        "/logout",
+        "/rest/auth/1/session",
+        "/rest/api/2/serverInfo",
+        "/rest/api/3/serverInfo",
+        "/api/admin/reset",
+    }
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if not path.startswith(("/rest/", "/api/")) or path in anonymous:
+            continue
+        deps = [route.dependant.call] + [d.call for d in route.dependant.dependencies]
+        names = {getattr(d, "__name__", "") for d in deps}
+        assert names & authenticators, f"{path} has no authenticating dependency: {names}"

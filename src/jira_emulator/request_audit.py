@@ -55,7 +55,14 @@ class RequestAudit:
             self._entries.clear()
 
 
-_CREDENTIAL_PATH_SUFFIXES = ("/rest/auth/1/session", "/myself/password", "/user/password", "/rest/pat/latest/tokens")
+_CREDENTIAL_PATH_SUFFIXES = (
+    "/rest/auth/1/session",
+    "/myself/password",
+    "/user/password",
+    "/rest/pat/latest/tokens",
+    # Admin webhook registrations carry a signing secret.
+    "/rest/webhooks/1.0/webhook",
+)
 
 
 def _carries_credentials(path: str) -> bool:

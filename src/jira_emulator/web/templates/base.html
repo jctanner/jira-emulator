@@ -856,7 +856,7 @@
     // embedded documents or non-http(s) URLs.
     var SAFE_TAGS = {A:1,B:1,BLOCKQUOTE:1,BR:1,CODE:1,DEL:1,DIV:1,EM:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,HR:1,I:1,
         IMG:1,LI:1,OL:1,P:1,PRE:1,S:1,SPAN:1,STRONG:1,TABLE:1,TBODY:1,TD:1,TH:1,THEAD:1,TR:1,UL:1,INPUT:1};
-    var SAFE_ATTRS = {href:1,src:1,alt:1,title:1,style:1,class:1,type:1,checked:1,disabled:1,colspan:1,rowspan:1,align:1};
+    var SAFE_ATTRS = {href:1,src:1,alt:1,title:1,class:1,type:1,checked:1,disabled:1,colspan:1,rowspan:1,align:1};
     function safeUrl(value) {
         var v = String(value).trim().toLowerCase().replace(/[\u0000-\u0020]/g, '');
         return /^(https?:|mailto:|\/|#)/.test(v) || !/^[a-z][a-z0-9+.-]*:/.test(v);
@@ -875,8 +875,7 @@
                 if (child.tagName === 'INPUT' && child.getAttribute('type') !== 'checkbox') { child.remove(); return; }
                 Array.prototype.slice.call(child.attributes).forEach(function(attr) {
                     var name = attr.name.toLowerCase();
-                    if (!SAFE_ATTRS[name] || ((name === 'href' || name === 'src') && !safeUrl(attr.value)) ||
-                        (name === 'style' && /url\(|expression|javascript:/i.test(attr.value))) {
+                    if (!SAFE_ATTRS[name] || ((name === 'href' || name === 'src') && !safeUrl(attr.value))) {
                         child.removeAttribute(attr.name);
                     }
                 });

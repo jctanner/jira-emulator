@@ -10,7 +10,11 @@ AUTH_MODE=strict JIRA_ENFORCE_PROJECT_PERMISSIONS=true python -m jira_emulator s
 
 Startup fails if `JIRA_ENFORCE_PROJECT_PERMISSIONS=true` is combined with
 `AUTH_MODE=permissive` or `none`: permissions are never enforced on
-unverified identities. With the flag off, schemes can still be prepared, and
+unverified identities. Startup also fails while the bootstrap administrator
+still uses the well-known default password or the well-known default API
+token — an administrator anyone can impersonate would make the whole model
+meaningless. Rotate both (see `docs/authentication.md`) before enabling the
+flag. With the flag off, schemes can still be prepared, and
 every authenticated user keeps full access to every project, as before.
 
 ## Model
@@ -73,7 +77,7 @@ schemes, adds and removes user grants, and assigns schemes to projects.
 | `ADD_COMMENTS` | `POST …/comment`, web comment. |
 | `CREATE_ATTACHMENTS` | Attachment upload (REST and web). |
 | `DELETE_ALL_ATTACHMENTS` / `DELETE_OWN_ATTACHMENTS` | Attachment delete. |
-| `LINK_ISSUES` | Issue links (on the source issue's project; both issues must be browsable) and remote links. |
+| `LINK_ISSUES` | Issue links — in *both* linked issues' projects, and both must be browsable, as in Jira Cloud — and remote links. |
 | `MANAGE_WATCHERS` | Adding or removing a watcher other than yourself. |
 | `ADMINISTER_PROJECTS` | Creating versions and creating, updating or deleting components. |
 
@@ -98,8 +102,10 @@ Fail-closed areas while enforcement is on:
 
 - Dynamic webhooks (`/rest/api/2/webhook*`) can only be managed by
   administrators, and existing dynamic webhooks (registered before
-  enforcement, or by a user later demoted) only receive events for projects
-  their owner can browse. Admin webhooks are always admin-only.
+  enforcement, or by a user later demoted) only receive events the owner can
+  see in full: the event's project *and every issue the payload names* (a
+  link event names both issues), re-checked at delivery time. Admin webhooks
+  are always admin-only.
 - `/api/admin/*`, imports, snapshots, reset and user management are
   admin-only in strict mode regardless of the flag.
 
@@ -115,9 +121,11 @@ subject to the same checks as that identity.
 - `CLOSE_ISSUES`, `RESOLVE_ISSUES`, `MOVE_ISSUES`, `SCHEDULE_ISSUES`,
   `SET_ISSUE_SECURITY`, `ASSIGNABLE_USER` and other keys can be granted but
   nothing in the emulator checks them.
-- Global metadata that does not reveal issues (statuses, priorities, issue
-  types, fields, labels, link types, users) stays visible to every
-  authenticated user.
+- Global reference metadata that does not reveal issues (statuses,
+  priorities, issue types, fields, link types, users) stays visible to every
+  authenticated user. Labels, however, belong to issues, so
+  `GET /rest/api/{2,3}/label` only lists labels from projects the caller may
+  browse.
 
 ## Example: a read-only bot and a submit bot
 

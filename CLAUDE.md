@@ -82,7 +82,7 @@ references/           # Jira API specs, JQL spec, auth spec, workflow research
 |---|---|---|
 | `AUTH_MODE` | `strict` | `strict` validates credentials; `permissive` / `none` are legacy fixture opt-outs (see `docs/authentication.md`) |
 | `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` | `admin` / legacy default token | Bootstrap administrator; applied only on first creation, never on restart |
-| `JIRA_ENFORCE_PROJECT_PERMISSIONS` | `false` | Jira Cloud project permission schemes; startup fails unless `AUTH_MODE=strict` |
+| `JIRA_ENFORCE_PROJECT_PERMISSIONS` | `false` | Jira Cloud project permission schemes; startup fails unless `AUTH_MODE=strict` and the admin uses neither well-known default credential |
 | `DATABASE_URL` | `sqlite+aiosqlite:///data/jira.db` | Database connection |
 | `PORT` | `8080` | Server port |
 | `SEED_DATA` | `true` | Auto-load sample projects/workflows |

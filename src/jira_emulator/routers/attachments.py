@@ -36,6 +36,11 @@ async def _project_of(db: AsyncSession, att: Attachment) -> int:
     return (await db.execute(select(Issue.project_id).where(Issue.id == att.issue_id))).scalar_one()
 
 
+def _disposition_filename(filename: str) -> str:
+    """Quote a filename for a Content-Disposition header value."""
+    return filename.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
 async def _can_see(db: AsyncSession, att: Attachment) -> bool:
     """Direct attachment access needs Browse on the attachment's project."""
     return await permission_service.can_browse(db, await _project_of(db, att))
@@ -104,7 +109,8 @@ async def upload_attachments(
 
     for upload in files:
         content = await upload.read()
-        filename = upload.filename or "unnamed"
+        # Never let a client filename escape the attachment directory.
+        filename = os.path.basename(upload.filename or "unnamed") or "unnamed"
         mime = upload.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
         size = len(content)
 
@@ -240,7 +246,7 @@ async def delete_attachment(
             "attachment": {"id": str(att.id), "filename": att.filename},
             "urlContext": {"attachment.id": att.id},
         },
-        project_id=att.issue_id,
+        project_id=project_id,
     )
 
     return Response(status_code=204)
@@ -275,7 +281,10 @@ async def get_attachment_content(
         path=disk_path,
         media_type=att.mime_type,
         filename=att.filename,
-        headers={"Content-Disposition": f'attachment; filename="{att.filename}"', **UNTRUSTED_CONTENT_HEADERS},
+        headers={
+            "Content-Disposition": f'attachment; filename="{_disposition_filename(att.filename)}"',
+            **UNTRUSTED_CONTENT_HEADERS,
+        },
     )
 
 

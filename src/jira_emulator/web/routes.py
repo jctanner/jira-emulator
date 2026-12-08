@@ -50,6 +50,12 @@ from jira_emulator.services.snapshot_service import (
 )
 from jira_emulator.web.auth import safe_next, web_access, web_actor
 
+
+def _disposition_filename(filename: str) -> str:
+    """Quote a filename for a Content-Disposition header value."""
+    return filename.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
 logger = logging.getLogger(__name__)
 
 templates = Jinja2Templates(directory=os.path.join(os.path.dirname(__file__), "templates"))
@@ -1049,8 +1055,10 @@ async def rollback_issue_web(
         )
     await permission_service.require(db, issue.project_id, permission_service.EDIT_ISSUES)
 
-    # Find the target history entry
-    target_stmt = select(IssueHistory).where(IssueHistory.id == history_id)
+    # Find the target history entry — it must belong to this issue, so a
+    # foreign (e.g. hidden-issue) history id is indistinguishable from a
+    # missing one.
+    target_stmt = select(IssueHistory).where(IssueHistory.id == history_id, IssueHistory.issue_id == issue.id)
     target_entry = (await db.execute(target_stmt)).scalar_one_or_none()
     if not target_entry:
         return HTMLResponse(
@@ -1230,7 +1238,8 @@ async def upload_attachment_web(
     now = datetime.utcnow()
     for upload in files:
         content = await upload.read()
-        filename = upload.filename or "unnamed"
+        # Never let a client filename escape the attachment directory.
+        filename = os.path.basename(upload.filename or "unnamed") or "unnamed"
         mime = upload.content_type or mt.guess_type(filename)[0] or "application/octet-stream"
         size = len(content)
 
@@ -1364,7 +1373,7 @@ async def view_attachment_web(
         media_type=att.mime_type,
         filename=att.filename,
         headers={
-            "Content-Disposition": f'inline; filename="{att.filename}"',
+            "Content-Disposition": f'inline; filename="{_disposition_filename(att.filename)}"',
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
         },
@@ -1391,12 +1400,15 @@ async def login_submit(
     password: str = Form(""),
     next: str = Form("/"),
 ):
-    from jira_emulator.auth.sessions import SESSION_COOKIE, create_session
-    from jira_emulator.services.auth_service import authenticate_password
+    from jira_emulator.auth.sessions import SESSION_COOKIE, create_session, delete_session
+    from jira_emulator.services.auth_service import authenticate_password, session_epoch
 
     settings = get_settings()
     if settings.AUTH_MODE != "strict":
         return RedirectResponse(url=safe_next(next), status_code=303)
+    # Sign out any session the browser already holds, so the new sign-in is
+    # the only live one (no session left behind from a previous user).
+    delete_session(request.cookies.get(SESSION_COOKIE))
     user = await authenticate_password(db, username.strip(), password)
     if user is None:
         return templates.TemplateResponse(
@@ -1410,7 +1422,7 @@ async def login_submit(
             },
             status_code=401,
         )
-    session_id = create_session(user.id, settings.SESSION_MAX_AGE_SECONDS)
+    session_id = create_session(user.id, settings.SESSION_MAX_AGE_SECONDS, epoch=await session_epoch(db, user.id))
     response = RedirectResponse(url=safe_next(next), status_code=303)
     response.set_cookie(
         SESSION_COOKIE,

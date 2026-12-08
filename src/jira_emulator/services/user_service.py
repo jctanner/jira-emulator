@@ -59,18 +59,20 @@ async def get_or_create_user(
 async def resolve_user_reference(db: AsyncSession, display_name: str, username: str) -> User:
     """A user named in issue data (assignee, reporter, watcher).
 
-    The emulator normally creates unknown users on the fly. While project
-    permissions are enforced, only administrators may do that implicitly;
-    anyone else must name an existing user (user management is admin-only).
+    In legacy modes the emulator creates unknown users on the fly. In
+    strict mode user management is admin-only, so only administrators may
+    create a user implicitly; anyone else must name an existing user.
     """
+    from jira_emulator.config import get_settings
     from jira_emulator.services.permission_service import current_context
 
-    ctx = current_context()
-    if ctx is not None and not ctx.unrestricted:
-        user = await get_user_by_username(db, username)
-        if user is None:
-            raise ValueError(f"User '{username}' does not exist.")
-        return user
+    if get_settings().AUTH_MODE == "strict":
+        ctx = current_context()
+        if ctx is None or not ctx.unrestricted:
+            user = await get_user_by_username(db, username)
+            if user is None:
+                raise ValueError(f"User '{username}' does not exist.")
+            return user
     return await get_or_create_user(db, display_name=display_name, username=username)
 
 
@@ -164,10 +166,18 @@ async def set_user_active(db: AsyncSession, user: User, active: bool) -> User:
 
 
 async def reset_password(db: AsyncSession, user: User, password: str) -> None:
-    """Replace a user's password with a newly hashed value."""
+    """Replace a user's password with a newly hashed value.
+
+    Also bumps the user's session epoch so browser sessions created before
+    the change (including in another process, e.g. the admin CLI) stop
+    working without a server restart.
+    """
     if not password:
         raise ValueError("Password is required.")
     user.password_hash = hash_password(password)
+    from jira_emulator.services.auth_service import bump_session_epoch
+
+    await bump_session_epoch(db, user.id)
     await db.flush()
 
 

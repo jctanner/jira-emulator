@@ -118,9 +118,11 @@ async def create_issue_link(
             detail=_jira_error([f"Issue '{outward_key}' not found"]),
         )
 
-    # Both issues are browsable (get_issue hides the others); linking needs
-    # Link issues in the source issue's project.
+    # Both issues are browsable (get_issue hides the others). Jira Cloud's
+    # contract for POST /issueLink: Browse projects for all projects
+    # containing the issues to be linked, and Link issues in both projects.
     await permission_service.require(db, inward_issue.project_id, permission_service.LINK_ISSUES)
+    await permission_service.require(db, outward_issue.project_id, permission_service.LINK_ISSUES)
 
     existing = (
         await db.execute(
@@ -184,8 +186,9 @@ async def delete_issue_link(
                 status_code=404,
                 detail=_jira_error([f"Issue link with id '{link_id}' not found"]),
             )
-    if source is not None:
-        await permission_service.require(db, source.project_id, permission_service.LINK_ISSUES)
+    for side in (source, destination):
+        if side is not None:
+            await permission_service.require(db, side.project_id, permission_service.LINK_ISSUES)
     payload = {
         "timestamp": int(datetime.utcnow().timestamp() * 1000),
         "webhookEvent": "issuelink_deleted",

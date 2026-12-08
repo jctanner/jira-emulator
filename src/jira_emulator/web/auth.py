@@ -44,6 +44,15 @@ def safe_next(next_url: str | None) -> str:
     return next_url
 
 
+def _origin_key(source: str) -> tuple[str, str, int]:
+    """(scheme, hostname, effective port) of an Origin/Referer value."""
+    parts = urlsplit(source)
+    port = parts.port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
+
+
 def _same_origin(request: Request) -> bool:
     """Reject cross-site form posts (CSRF). Same-origin requests carry Origin or Referer."""
     source = request.headers.get("origin") or request.headers.get("referer")
@@ -51,17 +60,24 @@ def _same_origin(request: Request) -> bool:
         # Non-browser clients send neither; the SameSite cookie already keeps
         # browsers from sending the session cross-site.
         return True
-    host = urlsplit(source).netloc.lower()
-    allowed = {request.headers.get("host", "").lower(), urlsplit(get_settings().BASE_URL).netloc.lower()}
-    return host in allowed
+    allowed = {_origin_key(str(request.url))}
+    base = urlsplit(get_settings().BASE_URL)
+    if base.scheme and base.hostname:
+        allowed.add(_origin_key(get_settings().BASE_URL))
+    return _origin_key(source) in allowed
 
 
 async def web_access(request: Request, db: AsyncSession = Depends(get_db, scope="function")) -> None:
     """Router-level dependency for every web UI route."""
-    if get_settings().AUTH_MODE != "strict" or request.url.path in PUBLIC_PATHS:
+    if get_settings().AUTH_MODE != "strict":
         return
+    # Every state-changing request must come from the emulator's own origin —
+    # including /login and /logout, or a foreign page could silently sign a
+    # victim into (or out of) an account (login/logout CSRF).
     if request.method not in SAFE_METHODS and not _same_origin(request):
         raise WebForbidden("Cross-site request rejected.")
+    if request.url.path in PUBLIC_PATHS:
+        return
     user = await _session_user(request, db)
     if user is None:
         target = request.url.path + (f"?{request.url.query}" if request.url.query else "")

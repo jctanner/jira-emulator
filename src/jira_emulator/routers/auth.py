@@ -5,8 +5,8 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from jira_emulator.auth.middleware import get_current_user
-from jira_emulator.auth.sessions import SESSION_COOKIE, create_session, delete_session, session_user_id
+from jira_emulator.auth.middleware import _session_user, get_current_user
+from jira_emulator.auth.sessions import SESSION_COOKIE, create_session, delete_session
 from jira_emulator.config import get_settings
 from jira_emulator.database import get_db
 from jira_emulator.models.user import User
@@ -121,7 +121,9 @@ async def session_login(
                 },
             )
 
-    session_id = create_session(user.id, settings.SESSION_MAX_AGE_SECONDS)
+    session_id = create_session(
+        user.id, settings.SESSION_MAX_AGE_SECONDS, epoch=await auth_service.session_epoch(db, user.id)
+    )
 
     response = SessionLoginResponse(
         session=SessionInfo(name="JSESSIONID", value=session_id),
@@ -144,39 +146,37 @@ async def get_session(
     settings = get_settings()
     base_url = settings.BASE_URL
 
-    # Check for JSESSIONID cookie
-    user_id = session_user_id(request.cookies.get(SESSION_COOKIE))
-    if user_id is not None:
-        user = await db.get(User, user_id)
-        if user and user.active:
-            return {
-                "self": f"{base_url}/rest/api/2/user?username={user.username}",
-                "name": user.username,
-                "loginInfo": {
-                    "failedLoginCount": 0,
-                    "loginCount": 1,
-                    "lastFailedLoginTime": None,
-                    "previousLoginTime": _format_datetime(datetime.utcnow()),
-                },
-            }
-
-    # Fall back to standard auth header
+    # A request that supplies credentials is judged on them alone: a bad
+    # Authorization header is a 401 even when a valid session cookie is
+    # also present (docs/authentication.md).
     auth_header = request.headers.get("Authorization", "")
     if auth_header:
-        try:
-            current_user = await get_current_user(request, db)
-            return {
-                "self": f"{base_url}/rest/api/2/user?username={current_user.username}",
-                "name": current_user.username,
-                "loginInfo": {
-                    "failedLoginCount": 0,
-                    "loginCount": 1,
-                    "lastFailedLoginTime": None,
-                    "previousLoginTime": _format_datetime(datetime.utcnow()),
-                },
-            }
-        except HTTPException:
-            pass
+        current_user = await get_current_user(request, db)
+        return {
+            "self": f"{base_url}/rest/api/2/user?username={current_user.username}",
+            "name": current_user.username,
+            "loginInfo": {
+                "failedLoginCount": 0,
+                "loginCount": 1,
+                "lastFailedLoginTime": None,
+                "previousLoginTime": _format_datetime(datetime.utcnow()),
+            },
+        }
+
+    # No credentials supplied: fall back to the JSESSIONID cookie
+    # (epoch-checked, so a rotated password ends it).
+    user = await _session_user(request, db)
+    if user is not None:
+        return {
+            "self": f"{base_url}/rest/api/2/user?username={user.username}",
+            "name": user.username,
+            "loginInfo": {
+                "failedLoginCount": 0,
+                "loginCount": 1,
+                "lastFailedLoginTime": None,
+                "previousLoginTime": _format_datetime(datetime.utcnow()),
+            },
+        }
 
     raise HTTPException(
         status_code=401,

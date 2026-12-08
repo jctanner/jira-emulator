@@ -103,7 +103,14 @@ async def ensure_bootstrap_admin(db: AsyncSession, settings) -> None:
             )
             logger.info("Bootstrap administrator '%s' created", username)
         else:
-            logger.info("Granted the admin role to existing user '%s'; its credentials are unchanged", username)
+            if not user.active:
+                logger.warning(
+                    "User '%s' is inactive and there is no other administrator; it was granted the admin "
+                    "role but stays inactive until an operator reactivates it",
+                    username,
+                )
+            else:
+                logger.info("Granted the admin role to existing user '%s'; its credentials are unchanged", username)
         await grant_role(db, user, ADMIN_ROLE)
     from jira_emulator.services.permission_service import default_scheme
 
@@ -112,12 +119,48 @@ async def ensure_bootstrap_admin(db: AsyncSession, settings) -> None:
     await _report_credentials(db, settings)
 
 
+def _has_default_password(user: User) -> bool:
+    return user.password_hash is not None and auth_service.verify_password(DEFAULT_ADMIN_PASSWORD, user.password_hash)
+
+
+async def _has_default_token(db: AsyncSession, user: User) -> bool:
+    tokens = (
+        await db.execute(
+            select(ApiToken).where(
+                ApiToken.user_id == user.id,
+                ApiToken.active.is_(True),
+                ApiToken.token_prefix == DEFAULT_API_TOKEN[:8],
+            )
+        )
+    ).scalars()
+    return any(auth_service.verify_token_hash(DEFAULT_API_TOKEN, t.token_hash) for t in tokens)
+
+
 async def _report_credentials(db: AsyncSession, settings) -> None:
-    """Warn about well-known or unapplied bootstrap credentials, without values."""
+    """Warn about well-known or unapplied bootstrap credentials, without values.
+
+    With project permission enforcement on, well-known credentials are not
+    merely warned about: an administrator that anyone can impersonate makes
+    the whole permission model meaningless, so startup fails instead.
+    """
     user = (await db.execute(select(User).where(User.username == settings.DEFAULT_USER))).scalar_one_or_none()
     if user is None or not await auth_service.is_admin(db, user):
         return
-    if user.password_hash and auth_service.verify_password(DEFAULT_ADMIN_PASSWORD, user.password_hash):
+    default_password = _has_default_password(user)
+    default_token = await _has_default_token(db, user)
+    if settings.JIRA_ENFORCE_PROJECT_PERMISSIONS and (default_password or default_token):
+        which = []
+        if default_password:
+            which.append("the well-known default password")
+        if default_token:
+            which.append("the well-known default API token")
+        raise RuntimeError(
+            "JIRA_ENFORCE_PROJECT_PERMISSIONS=true refuses to start while the administrator still uses "
+            + " and ".join(which)
+            + ". Rotate them with 'jira-emulator admin set-password' and 'jira-emulator admin "
+            "revoke-token' (or set ADMIN_PASSWORD / ADMIN_API_TOKEN before the first start), then restart."
+        )
+    if default_password:
         logger.warning(
             "Administrator '%s' still has the well-known default password; rotate it with "
             "'jira-emulator admin set-password'",
@@ -133,16 +176,7 @@ async def _report_credentials(db: AsyncSession, settings) -> None:
             "administrator is first created; use 'jira-emulator admin set-password' to rotate it",
             user.username,
         )
-    default_tokens = (
-        await db.execute(
-            select(ApiToken).where(
-                ApiToken.user_id == user.id,
-                ApiToken.active.is_(True),
-                ApiToken.token_prefix == DEFAULT_API_TOKEN[:8],
-            )
-        )
-    ).scalars()
-    if any(auth_service.verify_token_hash(DEFAULT_API_TOKEN, t.token_hash) for t in default_tokens):
+    if default_token:
         logger.warning(
             "Administrator '%s' has an active well-known default API token; revoke it once clients use their own token",
             user.username,

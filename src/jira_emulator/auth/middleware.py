@@ -21,7 +21,7 @@ def _parse_basic_auth(header_value: str) -> tuple[str, str] | None:
         scheme, _, encoded = header_value.partition(" ")
         if scheme.lower() != "basic":
             return None
-        decoded = base64.b64decode(encoded).decode("utf-8")
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
         username, _, password = decoded.partition(":")
         if not username:
             return None
@@ -84,13 +84,18 @@ def _unauthorized(message: str) -> HTTPException:
 
 
 async def _session_user(request: Request, db: AsyncSession) -> User | None:
-    from jira_emulator.auth.sessions import SESSION_COOKIE, session_user_id
+    from jira_emulator.auth.sessions import SESSION_COOKIE, get_session
+    from jira_emulator.services.auth_service import session_epoch
 
-    user_id = session_user_id(request.cookies.get(SESSION_COOKIE))
-    if user_id is None:
+    session = get_session(request.cookies.get(SESSION_COOKIE))
+    if session is None:
         return None
-    user = await db.get(User, user_id)
+    user = await db.get(User, session.user_id)
     if user is None or not user.active:
+        return None
+    # A password rotation (possibly from the admin CLI, another process)
+    # bumps the epoch; sessions minted before it are no longer valid.
+    if await session_epoch(db, user.id) != session.epoch:
         return None
     return user
 
@@ -154,6 +159,11 @@ async def get_optional_user(
             from jira_emulator.services.permission_service import install_context
 
             await install_context(db, user)
+        else:
+            from jira_emulator.services.permission_service import clear_context
+
+            # Never inherit a context on an anonymous request.
+            clear_context()
         return user
     return await get_current_user(request, db)
 

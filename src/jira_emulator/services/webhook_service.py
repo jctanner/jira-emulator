@@ -37,6 +37,64 @@ def _jql_matches(jql: str, fields: dict) -> bool:
     return True
 
 
+_ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
+
+
+def _referenced_issue_keys(payload: dict) -> set[str]:
+    """Issue keys named in a webhook payload (urlContext values)."""
+    keys = set()
+    for value in (payload.get("urlContext") or {}).values():
+        if isinstance(value, str) and _ISSUE_KEY_RE.match(value):
+            keys.add(value)
+    return keys
+
+
+def _referenced_issue_ids(payload: dict) -> set[int]:
+    """Issue ids named anywhere in a webhook payload (links carry both sides)."""
+    ids = set()
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("sourceIssueId", "destinationIssueId", "issueId") and str(v).isdigit():
+                    ids.add(int(v))
+                elif k == "issue" and isinstance(v, dict) and str(v.get("id", "")).isdigit():
+                    ids.add(int(v["id"]))
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(payload)
+    return ids
+
+
+async def recipient_may_receive(db: AsyncSession, owner_user_id: int, payload: dict, project_id: int | None) -> bool:
+    """A dynamic webhook delivers only what its owner may browse.
+
+    Checks the event's project *and every issue the payload names* — a link
+    event names both issues, and its urlContext carries both keys, so a
+    recipient who cannot browse one side must not receive the event at all.
+    Unresolvable references (e.g. an issue deleted by its own event) are
+    ignored.
+    """
+    from jira_emulator.models.issue import Issue
+    from jira_emulator.services.permission_service import BROWSE_PROJECTS, user_has
+
+    if project_id is not None and not await user_has(db, owner_user_id, project_id, BROWSE_PROJECTS):
+        return False
+    project_ids = {project_id} if project_id is not None else set()
+    keys = _referenced_issue_keys(payload)
+    ids = _referenced_issue_ids(payload) | (
+        set((await db.execute(select(Issue.id).where(Issue.key.in_(keys)))).scalars()) if keys else set()
+    )
+    if ids:
+        rows = (await db.execute(select(Issue.id, Issue.project_id).where(Issue.id.in_(ids)))).all()
+        project_ids.update(project for _id, project in rows)
+    allowed = [await user_has(db, owner_user_id, pid, BROWSE_PROJECTS) for pid in project_ids]
+    return all(allowed)
+
+
 EVENTS = {
     "jira:issue_created",
     "jira:issue_updated",
@@ -292,13 +350,15 @@ async def enqueue_event(
             continue
         if webhook.project_id is not None and webhook.project_id != project_id:
             continue
-        if webhook.kind == "dynamic":
+        if webhook.kind == "dynamic" and (
+            webhook.owner_user_id is None
+            or not await recipient_may_receive(db, webhook.owner_user_id, payload, project_id)
+        ):
             # A dynamic webhook delivers only what its owner may browse
-            # (registrations made before enforcement, or by demoted users).
-            from jira_emulator.services.permission_service import BROWSE_PROJECTS, user_has
-
-            if not await user_has(db, webhook.owner_user_id, project_id, BROWSE_PROJECTS):
-                continue
+            # (registrations made before enforcement, or by demoted users) —
+            # including every issue the payload names, not just the event's
+            # own project.
+            continue
         if webhook.jql_filter and issue_fields is not None and not _jql_matches(webhook.jql_filter, issue_fields):
             continue
         fields = _json(webhook.field_ids_filter, []) or []
